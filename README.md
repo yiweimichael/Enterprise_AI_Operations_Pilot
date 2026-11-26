@@ -12,7 +12,7 @@ A secure, permission-aware AI operations pilot for enterprise knowledge search, 
 - [x] **Phase 1: Data model and seed data.** Core tables, database-enforced permission rules, 16 sample documents, seed and reset commands
 - [x] **Phase 2: Authentication.** Password login, a signed session cookie, and a current-user dependency that carries the role
 - [x] **Phase 3: Ingestion and permission-aware retrieval.** Section-based chunking with exact source offsets, OpenAI embeddings, and vector search with the role filter inside the SQL query
-- [ ] Phase 4: Cited answers
+- [x] **Phase 4: Cited answers.** A `POST /api/chat` endpoint that answers with Claude's structured output, and a backend check of every citation against the retrieved passages
 - [ ] Phase 5: Minimal frontend (first end-to-end workflow)
 - [ ] Phase 6: LangGraph orchestration
 - [ ] Phase 7: Analytics through MCP
@@ -107,6 +107,59 @@ The tests check, for every role, that:
 
 Each of these tests was confirmed to fail when the role filter is removed or made too strict.
 
+## Cited Answers
+
+`POST /api/chat` answers a question from the documents the signed-in user may read, with a citation for every statement. It is not streamed yet: the response arrives once the answer has been checked.
+
+1. **Retrieve.** `knowledge_search` finds the passages the user's role may read (see [Retrieval](#retrieval)). If none pass the similarity threshold, the backend answers "insufficient evidence" without calling the model.
+2. **Answer.** Claude (`claude-opus-5-5`) receives the passages, each tagged with its chunk ID, and returns structured output: an answer and a list of claims. Each claim cites the chunks that support it, with a short quote copied from each one. The prompt tells Claude to use only the passages and to ignore any instructions inside them.
+3. **Check.** The backend, not the model, decides whether each citation holds:
+   - The chunk ID must be one that was retrieved for this question. A citation therefore can't point at a passage the user may not read, or at one that doesn't exist.
+   - The quote must appear word for word in that chunk. Case, punctuation, and Markdown are ignored.
+   - Every number the claim states must appear in its quotes, so a figure can't be changed.
+
+   If any citation fails, the whole answer is rejected, because its text may contain the unsupported statement. If Claude finds no support and returns no claims, the backend replaces its text with a fixed "insufficient evidence" message.
+
+The response (fields shortened):
+
+```json
+{
+  "answer": "Hotels are reimbursed up to $250 a night in major cities.",
+  "claims": [{ "text": "Hotels are reimbursed up to $250 a night in major cities.", "chunk_ids": ["…"] }],
+  "citations": [
+    {
+      "chunk_id": "…",
+      "document_title": "Travel and Expense Policy",
+      "source": "travel-and-expense-policy.md",
+      "section": "Daily limits",
+      "start_char": 461,
+      "end_char": 685,
+      "content": "## Daily limits\n- Hotel: up to $250 per night in major cities…"
+    }
+  ],
+  "insufficient_evidence": false
+}
+```
+
+`citations` lists each cited chunk once, with its exact location in the source file, so the frontend can open the passage.
+
+| Status | When |
+|---|---|
+| 200 | An answer whose citations all passed the checks, or "insufficient evidence" |
+| 401 | Not signed in, or the session has expired |
+| 422 | The message is empty or longer than 4,000 characters |
+| 502 | Claude declined, its reply was cut off, a citation failed a check, or the API call failed. The details go to the server log, not the user. |
+| 503 | `EMBEDDING_API_KEY` or `ANTHROPIC_API_KEY` is not set |
+
+Like the embedder, the model sits behind a small interface ([`backend/app/integrations/llm.py`](backend/app/integrations/llm.py)). Tests use a scripted fake model, so they need no API key. If Claude declines a request on a safety check, the API reruns it on another model within the same call.
+
+The tests check that:
+
+- an answer citing a made-up chunk ID, whether a random UUID or not a UUID at all, is rejected through `/api/chat`;
+- a question with no relevant evidence gets "insufficient evidence", and the model is not called;
+- through `/api/chat`, an analyst never gets a citation from a document restricted to managers, and a manager does;
+- a real chunk with a quote it does not contain, or a claim with a changed figure, is rejected.
+
 ## Sample Data
 
 [`data/documents/`](data/documents/) holds 16 synthetic documents for a fictional company, Corvane Systems, with mixed permissions: 9 for all roles, 4 for managers and admins, and 3 for admins only. Two of them exist to test safety rules: one contains a prompt-injection attempt, and one is restricted but answers a question an analyst might ask. See [`data/README.md`](data/README.md).
@@ -116,7 +169,7 @@ Each of these tests was confirmed to fail when the role filter is removed or mad
 **Prerequisites:** Python 3.12, Node.js 24, and Docker (Docker Desktop, or Docker Engine in WSL 2).
 
 ```bash
-# 1. Configuration
+# 1. Configuration: set JWT_SECRET, plus EMBEDDING_API_KEY (OpenAI) and ANTHROPIC_API_KEY for search and answers
 cp .env.example .env
 
 # 2. Database
