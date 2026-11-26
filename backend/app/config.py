@@ -25,6 +25,11 @@ class Settings(BaseSettings):
     # Password for the seeded demo users.
     demo_password: str = "demo-password"
 
+    # "fake" needs no API key and gives scripted replies, for tests and offline demos.
+    llm_provider: Literal["anthropic", "fake"] = "anthropic"
+    llm_model: str = "claude-opus-5-5"
+    anthropic_api_key: SecretStr | None = None
+
     # "fake" needs no API key and gives deterministic vectors, for tests and offline demos.
     embedding_provider: Literal["openai", "fake"] = "openai"
     embedding_model: str = "text-embedding-3-small"

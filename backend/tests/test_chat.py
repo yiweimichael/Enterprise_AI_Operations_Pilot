@@ -1,0 +1,241 @@
+import re
+import uuid
+from collections.abc import Iterator
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import chat
+from app.auth import SESSION_COOKIE, create_session_token
+from app.config import Settings, get_settings
+from app.database import get_db
+from app.integrations.embeddings import FakeEmbedder
+from app.integrations.llm import FakeLLM
+from app.main import app
+from app.models import EMBEDDING_DIMENSIONS
+from app.schemas import ChatResponse, CurrentUser, Passage
+from scripts.ingest import ingest
+from scripts.seed import seed
+
+EMBEDDER = FakeEmbedder(EMBEDDING_DIMENSIONS)
+
+
+def passage(content: str, title: str = "Travel and Expense Policy") -> Passage:
+    return Passage(
+        chunk_id=uuid.uuid4(),
+        document_id=uuid.uuid4(),
+        document_title=title,
+        source="travel-and-expense-policy.md",
+        section="Daily limits",
+        page=None,
+        start_char=10,
+        end_char=10 + len(content),
+        content=content,
+        similarity=0.7,
+    )
+
+
+HOTEL = passage("- Hotel: up to $250 per night in major cities.")
+MEALS = passage("- Meals: up to $75 per day, including tips.")
+
+
+def cited_reply(*claims: tuple[str, Passage, str]) -> dict:
+    return {
+        "answer": " ".join(text for text, _, _ in claims),
+        "claims": [
+            {"text": text, "citations": [{"chunk_id": str(p.chunk_id), "quote": quote}]}
+            for text, p, quote in claims
+        ],
+    }
+
+
+def signed_in(client: TestClient, role: str = "analyst") -> TestClient:
+    user = CurrentUser(id=uuid.uuid4(), email=f"{role}@example.com", display_name=role, role=role)
+    client.cookies.set(SESSION_COOKIE, create_session_token(user))
+    return client
+
+
+@pytest.fixture
+def overrides() -> Iterator[dict]:
+    """Dependency overrides for one test, removed afterwards."""
+    yield app.dependency_overrides
+    for dependency in (chat.get_chat_llm, chat.get_chat_embedder, get_db):
+        app.dependency_overrides.pop(dependency, None)
+
+
+@pytest.fixture
+def stub_search(monkeypatch, overrides) -> Iterator[dict]:
+    """Retrieval replaced by a stub, so these tests need no database."""
+    state: dict = {"passages": [HOTEL, MEALS], "users": []}
+
+    def knowledge_search(query, user, db, embedder):
+        state["users"].append(user)
+        return state["passages"]
+
+    monkeypatch.setattr(chat, "knowledge_search", knowledge_search)
+    overrides[get_db] = lambda: None
+    overrides[chat.get_chat_embedder] = lambda: EMBEDDER
+    yield state
+
+
+def post_chat(client: TestClient, message: str = "What are the travel limits?"):
+    return client.post("/api/chat", json={"message": message})
+
+
+def test_chat_requires_a_session():
+    assert post_chat(TestClient(app)).status_code == 401
+
+
+@pytest.mark.parametrize("message", ["", "   ", "x" * 4001], ids=["empty", "blank", "too-long"])
+def test_chat_rejects_blank_or_oversized_messages(stub_search, overrides, message):
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(replies=[])
+
+    assert post_chat(signed_in(TestClient(app)), message).status_code == 422
+
+
+def test_chat_returns_a_typed_cited_answer(stub_search, overrides):
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(
+        replies=[
+            cited_reply(
+                ("Meals are capped at $75 a day.", MEALS, "up to $75 per day"),
+                ("Hotels are capped at $250 a night.", HOTEL, "up to $250 per night"),
+                ("Tips count toward the meal limit.", MEALS, "per day, including tips"),
+            )
+        ]
+    )
+
+    response = post_chat(signed_in(TestClient(app), "manager"))
+
+    assert response.status_code == 200
+    body = ChatResponse.model_validate(response.json())
+    assert not body.insufficient_evidence
+    assert [claim.chunk_ids for claim in body.claims] == [
+        [MEALS.chunk_id],
+        [HOTEL.chunk_id],
+        [MEALS.chunk_id],
+    ]
+    # Each cited chunk once, in the order first cited, with its source location.
+    assert [c.chunk_id for c in body.citations] == [MEALS.chunk_id, HOTEL.chunk_id]
+    assert (body.citations[1].start_char, body.citations[1].end_char) == (
+        HOTEL.start_char,
+        HOTEL.end_char,
+    )
+    assert "similarity" not in response.json()["citations"][0]
+    # The role used for retrieval came from the session cookie.
+    assert [user.role for user in stub_search["users"]] == ["manager"]
+
+
+def test_chat_returns_insufficient_evidence_without_calling_the_model(stub_search, overrides):
+    stub_search["passages"] = []
+    llm = FakeLLM(replies=[])
+    overrides[chat.get_chat_llm] = lambda: llm
+
+    response = post_chat(signed_in(TestClient(app)))
+
+    assert response.status_code == 200
+    body = ChatResponse.model_validate(response.json())
+    assert body.insufficient_evidence
+    assert (body.claims, body.citations) == ([], [])
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "made_up_id", [str(uuid.uuid4()), "passage-1"], ids=["unknown-uuid", "not-a-uuid"]
+)
+def test_a_made_up_chunk_id_returns_502(stub_search, overrides, caplog, made_up_id):
+    # The quote is genuine text from a retrieved passage: only the chunk ID is wrong.
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(
+        replies=[
+            {
+                "answer": "Hotels are capped at $250 a night.",
+                "claims": [
+                    {
+                        "text": "Hotels are capped at $250 a night.",
+                        "citations": [{"chunk_id": made_up_id, "quote": "up to $250 per night"}],
+                    }
+                ],
+            }
+        ]
+    )
+
+    response = post_chat(signed_in(TestClient(app)))
+
+    assert response.status_code == 502
+    assert made_up_id not in response.text
+    # The rejection was for the chunk ID, not some other failure.
+    assert f"cites {made_up_id!r}, which was not retrieved" in caplog.text
+
+
+def test_unsupported_citations_return_502_without_details(stub_search, overrides):
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(
+        replies=[cited_reply(("Hotels are capped at $300.", HOTEL, "up to $250 per night"))]
+    )
+
+    response = post_chat(signed_in(TestClient(app)))
+
+    assert response.status_code == 502
+    assert "300" not in response.text
+    assert str(HOTEL.chunk_id) not in response.text
+
+
+def test_a_missing_api_key_returns_503(stub_search, monkeypatch):
+    settings = Settings(jwt_secret="x" * 32, llm_provider="anthropic", anthropic_api_key=None)
+    monkeypatch.setattr(chat, "get_settings", lambda: settings)
+    chat.get_chat_llm.cache_clear()
+    try:
+        response = post_chat(signed_in(TestClient(app)))
+    finally:
+        chat.get_chat_llm.cache_clear()
+
+    assert response.status_code == 503
+    assert "ANTHROPIC_API_KEY" in response.json()["detail"]
+
+
+# End to end with the database: real retrieval, fake embedder and model.
+
+
+def cite_every_passage(system, messages):
+    """A model that cites the first four words of each passage it is given."""
+    prompt = messages[-1].content
+    passages = re.findall(r'<passage chunk_id="([^"]+)"[^>]*>\n(.*?)\n</passage>', prompt, re.S)
+    return {
+        "answer": "Here is what the documents say.",
+        "claims": [
+            {
+                "text": "The documents cover this.",
+                "citations": [{"chunk_id": chunk_id, "quote": " ".join(content.split()[:4])}],
+            }
+            for chunk_id, content in passages
+        ],
+    }
+
+
+@pytest.mark.parametrize("role, can_see_discounts", [("analyst", False), ("manager", True)])
+def test_citations_only_point_at_documents_the_role_may_read(
+    db, client, tmp_path, monkeypatch, role, can_see_discounts
+):
+    (tmp_path / "travel.md").write_text(
+        "---\ntitle: Travel\nallowed_roles: [analyst, manager, admin]\n---\n"
+        "## Hotels\nThe hotel limit is 250 per night.",
+        encoding="utf-8",
+    )
+    (tmp_path / "discounts.md").write_text(
+        "---\ntitle: Discounts\nallowed_roles: [manager, admin]\n---\n"
+        "## Renewal\nThe renewal discount for an at risk customer is 15 percent.",
+        encoding="utf-8",
+    )
+    seed(db, tmp_path)
+    ingest(db, EMBEDDER, tmp_path)
+    # The fake embedder scores lower than a real model, as in test_retrieval.py.
+    monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.2)
+    app.dependency_overrides[chat.get_chat_embedder] = lambda: EMBEDDER
+    app.dependency_overrides[chat.get_chat_llm] = lambda: FakeLLM(respond=cite_every_passage)
+    try:
+        response = post_chat(signed_in(client, role), "renewal discount for an at risk customer")
+    finally:
+        app.dependency_overrides.pop(chat.get_chat_embedder)
+        app.dependency_overrides.pop(chat.get_chat_llm)
+
+    assert response.status_code == 200
+    sources = {c["source"] for c in response.json()["citations"]}
+    assert ("discounts.md" in sources) is can_see_discounts
