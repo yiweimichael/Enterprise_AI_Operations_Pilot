@@ -79,7 +79,7 @@ Every protected endpoint gets the user from the `get_current_user` dependency, w
 | `POST /api/auth/logout` | Clears the session cookie |
 | `GET /api/auth/me` | Returns the signed-in user, or 401 |
 
-The demo users (`analyst@example.com`, `manager@example.com`, `admin@example.com`) sign in with `DEMO_PASSWORD` from `.env`. `JWT_SECRET` must be set in `.env` (at least 32 characters) or the backend will not start.
+The demo users (`analyst@example.com`, `manager@example.com`, `admin@example.com`) sign in with `DEMO_PASSWORD` from `.env`, which defaults to `demo-password`. `JWT_SECRET` must be set in `.env` (at least 32 characters) or the backend will not start.
 
 ## Ingestion
 
@@ -160,12 +160,17 @@ The tests check that:
 - through `/api/chat`, an analyst never gets a citation from a document restricted to managers, and a manager does;
 - a real chunk with a quote it does not contain, or a claim with a changed figure, is rejected.
 
+### Known limitations
+
+- **Answers take 2–10 seconds.** Retrieval takes under half a second; the rest is Claude writing the answer, its claims, and a quote for each citation, which is about three times the length of the answer itself. Nothing is shown until the whole answer has been checked.
+- **Codes like "L3" can get an answer rejected.** The number check treats any word with a digit as a figure. When Claude states an escalation tier ("L3") but quotes text that doesn't include it, the whole answer fails with a 502. "How do I escalate a customer issue?" hits this most of the time.
+
 ## Frontend
 
 The Next.js app has two pages:
 
 - **`/login`.** Email and password sign-in through `POST /api/auth/login`. The backend sets the httpOnly session cookie, so frontend code never sees the token. A visitor who is already signed in goes straight to the chat.
-- **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`. Each statement in an answer is followed by numbered citations. If the claims are not written word for word in the answer, they are listed under it with their citations instead. Clicking a citation opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
+- **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`. The answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
 
 `proxy.ts` sends visitors without a session cookie from `/` to `/login`. It does not verify the cookie, because only the backend has the signing key. An expired session is caught when `/api/auth/me` or `/api/chat` returns 401, and the user is sent back to `/login`.
 
@@ -220,6 +225,8 @@ python -m scripts.reset_db
 python -m scripts.ingest
 ```
 
+Then start the backend and frontend (see below), open http://localhost:3000, and sign in as `analyst@example.com` with password `demo-password`. To see the permission rules at work, ask "What is the maximum renewal discount for an at-risk customer?" as the analyst, which returns "insufficient evidence", then sign out and ask again as `manager@example.com`, which returns a cited answer. The [demo recording](docs/media/v0.1-demo.webm) shows this flow.
+
 ### Running the services
 
 | Service | Command (from its folder) | URL |
@@ -250,18 +257,21 @@ cd mcp_server && ruff check . && ruff format --check . && pytest
 cd frontend && npm run lint && npm run gen:api && npm run typecheck && npm test
 ```
 
+CI also re-exports `openapi.json` and regenerates `lib/api-types.ts`, and fails if either differs from the committed file (see [API types](#api-types)).
+
 ## Project Structure
 
 ```text
 frontend/               Next.js chat and approval interface
 backend/                FastAPI API, LangGraph workflows, RAG, and approvals
 backend/migrations/     Alembic database migrations
-backend/scripts/        Seed, reset, and ingestion commands
+backend/scripts/        Seed, reset, ingestion, and OpenAPI export commands
 backend/tests/          Backend unit, database, and security tests
 mcp_server/             Analytics and CRM MCP tools (streamable HTTP)
 mcp_server/tests/       MCP tool and safety tests
 data/                   Sample documents and analytics data
 docs/                   Architecture documentation
+docs/media/             Demo recordings
 docker-compose.yml      Local PostgreSQL + pgvector
 .github/workflows/      CI pipeline
 ```
