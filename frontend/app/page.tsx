@@ -1,12 +1,6 @@
-import ApprovalPanel from "@/components/ApprovalPanel";
 import Chat from "@/components/Chat";
 
+// The approvals panel joins this page in Phase 8.
 export default function Home() {
-  return (
-    <main>
-      <h1>Enterprise AI Operations Pilot</h1>
-      <Chat />
-      <ApprovalPanel />
-    </main>
-  );
+  return <Chat />;
 }

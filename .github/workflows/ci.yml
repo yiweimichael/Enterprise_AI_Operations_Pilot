@@ -40,6 +40,13 @@ jobs:
       - run: ruff format --check .
       - run: alembic upgrade head
       - run: pytest
+      - name: OpenAPI schema is up to date
+        run: |
+          python -m scripts.export_openapi
+          git diff --exit-code ../frontend/openapi.json || {
+            echo "::error::frontend/openapi.json is out of date. Run 'python -m scripts.export_openapi' in backend/ and 'npm run gen:api' in frontend/, then commit both."
+            exit 1
+          }
 
   mcp-server:
     runs-on: ubuntu-latest
@@ -72,4 +79,12 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm ci
       - run: npm run lint
+      - name: API types match openapi.json
+        run: |
+          npm run gen:api
+          git diff --exit-code lib/api-types.ts || {
+            echo "::error::lib/api-types.ts is out of date. Run 'npm run gen:api' and commit it."
+            exit 1
+          }
       - run: npm run typecheck
+      - run: npm test
