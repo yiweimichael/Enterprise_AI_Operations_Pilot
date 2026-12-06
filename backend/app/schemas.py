@@ -1,7 +1,7 @@
 """Pydantic request and response models shared with the frontend via OpenAPI."""
 
 import uuid
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 
@@ -63,8 +63,39 @@ class CitedAnswer(BaseModel):
 class ChatRequest(BaseModel):
     # Bounded so one request cannot send an arbitrarily large prompt to the model.
     message: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
+    # The conversation to continue, from an earlier ChatResponse; omit it to start one.
+    # Threads belong to the signed-in user: another user's thread_id starts a new thread.
+    thread_id: uuid.UUID | None = None
 
 
-class ChatResponse(CitedAnswer):
+class TableColumn(BaseModel):
+    name: str
+    # The PostgreSQL type, for example "bigint", "numeric", "date" or "text[]".
+    type: str
+
+
+class ResultTable(BaseModel):
+    """The rows an analytics answer was written from, and the query that returned them."""
+
+    # The statement that ran, after the analytics tool's checks.
+    sql: str
+    columns: list[TableColumn]
+    # One list per row, in column order. A value is a string, number, boolean, null,
+    # or a list of those; dates and times are ISO 8601 strings.
+    rows: list[list[Any]]
+    # True when the query matched more rows than were returned.
+    truncated: bool
+
+
+class ChatReply(CitedAnswer):
+    """An answer with what backs it: cited passages, or the rows of a query."""
+
     # The chunks the claims cite, each once, in the order first cited.
     citations: list[Citation]
+    # Set for an analytics answer. `claims` and `citations` are then empty.
+    table: ResultTable | None = None
+
+
+class ChatResponse(ChatReply):
+    # Send this back with the next message to continue the same conversation.
+    thread_id: uuid.UUID

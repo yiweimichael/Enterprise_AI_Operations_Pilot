@@ -15,6 +15,7 @@ from sqlalchemy.engine import make_url
 from app.config import get_settings
 from app.database import engine
 from scripts.seed import seed
+from scripts.seed_analytics import describe_logins, enable_role_logins, seed_analytics
 
 ALEMBIC_INI = Path(__file__).resolve().parents[1] / "alembic.ini"
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -35,7 +36,13 @@ def main() -> None:
 
     with engine.begin() as connection:
         result = seed(connection)
-    print(f"Reset the database and seeded {result.users} users and {result.documents} documents.")
+        analytics = seed_analytics(connection)
+        logins = enable_role_logins(connection, get_settings())
+    print(
+        f"Reset the database and seeded {result.users} users, {result.documents} documents, "
+        f"and {analytics['tickets']} analytics tickets."
+    )
+    print(describe_logins(logins))
 
 
 if __name__ == "__main__":

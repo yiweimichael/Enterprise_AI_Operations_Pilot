@@ -16,6 +16,12 @@ dependencies = [
     "argon2-cffi>=23.1",
     "openai>=1.60",
     "anthropic>=2.14",
+    "langgraph>=1.2,<2",
+    # Upgrading this package can add checkpoint-table migrations; see migration 0003.
+    "langgraph-checkpoint-postgres>=3.2,<4",
+    "psycopg-pool>=3.2",
+    # The client for the MCP server's tools (app/integrations/mcp_client.py).
+    "mcp>=2.3,<3",
 ]
 
 [project.optional-dependencies]

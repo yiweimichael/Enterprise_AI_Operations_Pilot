@@ -42,6 +42,17 @@ class Settings(BaseSettings):
     retrieval_min_similarity: float = Field(default=0.5, ge=-1, le=1)
     retrieval_top_k: int = Field(default=5, ge=1, le=50)
 
+    # The MCP server, which runs the analytics tools. The token is a secret the two
+    # services share: the MCP server accepts calls only from a caller that sends it.
+    mcp_server_url: str = "http://localhost:8001/mcp"
+    mcp_auth_token: SecretStr | None = None
+
+    # Connection URLs of the two read-only analytics database roles. The MCP server
+    # connects with them; here they are used only by the seed scripts, which give each
+    # role the password in its URL.
+    analytics_reader_url: SecretStr | None = None
+    analytics_account_reader_url: SecretStr | None = None
+
 
 @lru_cache
 def get_settings() -> Settings:

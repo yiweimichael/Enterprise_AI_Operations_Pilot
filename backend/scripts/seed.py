@@ -1,4 +1,4 @@
-"""Seed demo users and sample document records.
+"""Seed demo users, sample document records, and the analytics dataset.
 
 Run from backend/:  python -m scripts.seed
 
@@ -7,7 +7,9 @@ Demo users sign in with DEMO_PASSWORD from the environment.
 Safe to run repeatedly: users are upserted by email and documents by file name.
 Documents whose files were deleted are removed along with their chunks. Users are
 never removed, because audit logs must keep referring to them. Chunks and
-embeddings are created by ingestion (python -m scripts.ingest), not here.
+embeddings are created by ingestion (python -m scripts.ingest), not here. The
+analytics tables are replaced with the fixed dataset in data/analytics/ (see
+scripts/seed_analytics.py).
 """
 
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from app.auth import hash_password
 from app.config import get_settings
 from app.database import engine
 from app.models import ROLES, Document, User
+from scripts.seed_analytics import describe_logins, enable_role_logins, seed_analytics
 
 DOCUMENTS_DIR = Path(__file__).resolve().parents[2] / "data" / "documents"
 
@@ -122,10 +125,17 @@ def seed(connection: Connection, directory: Path = DOCUMENTS_DIR) -> SeedResult:
 def main() -> None:
     with engine.begin() as connection:
         result = seed(connection)
+        analytics = seed_analytics(connection)
+        logins = enable_role_logins(connection, get_settings())
     print(
         f"Seeded {result.users} users and {result.documents} documents; "
         f"removed {result.removed_documents} documents whose files no longer exist."
     )
+    print(
+        f"Loaded the analytics dataset: {analytics['accounts']} accounts "
+        f"and {analytics['tickets']} tickets."
+    )
+    print(describe_logins(logins))
 
 
 if __name__ == "__main__":

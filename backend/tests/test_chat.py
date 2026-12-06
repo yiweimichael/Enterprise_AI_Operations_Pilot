@@ -4,6 +4,7 @@ from collections.abc import Iterator
 
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.checkpoint.memory import InMemorySaver
 
 from app import chat
 from app.auth import SESSION_COOKIE, create_session_token
@@ -14,6 +15,9 @@ from app.integrations.llm import FakeLLM
 from app.main import app
 from app.models import EMBEDDING_DIMENSIONS
 from app.schemas import ChatResponse, CurrentUser, Passage
+from app.workflows import knowledge
+from app.workflows.checkpointer import checkpoint_serializer
+from app.workflows.graph import build_chat_graph, thread_config
 from scripts.ingest import ingest
 from scripts.seed import seed
 
@@ -49,37 +53,55 @@ def cited_reply(*claims: tuple[str, Passage, str]) -> dict:
     }
 
 
-def signed_in(client: TestClient, role: str = "analyst") -> TestClient:
-    user = CurrentUser(id=uuid.uuid4(), email=f"{role}@example.com", display_name=role, role=role)
-    client.cookies.set(SESSION_COOKIE, create_session_token(user))
+def make_user(role: str = "analyst") -> CurrentUser:
+    return CurrentUser(id=uuid.uuid4(), email=f"{role}@example.com", display_name=role, role=role)
+
+
+def signed_in(
+    client: TestClient, role: str = "analyst", user: CurrentUser | None = None
+) -> TestClient:
+    client.cookies.set(SESSION_COOKIE, create_session_token(user or make_user(role)))
     return client
+
+
+def memory_graph():
+    """The chat graph with an in-memory checkpointer, using the app's serializer.
+
+    Only the knowledge workflow, so the router makes no model call: these tests script
+    the model's answers, not its routing (see test_analytics_workflow.py for that).
+    """
+    return build_chat_graph(InMemorySaver(serde=checkpoint_serializer()), [knowledge.WORKFLOW])
 
 
 @pytest.fixture
 def overrides() -> Iterator[dict]:
     """Dependency overrides for one test, removed afterwards."""
     yield app.dependency_overrides
-    for dependency in (chat.get_chat_llm, chat.get_chat_embedder, get_db):
+    for dependency in (chat.get_chat_llm, chat.get_chat_embedder, chat.get_chat_graph, get_db):
         app.dependency_overrides.pop(dependency, None)
 
 
 @pytest.fixture
 def stub_search(monkeypatch, overrides) -> Iterator[dict]:
-    """Retrieval replaced by a stub, so these tests need no database."""
-    state: dict = {"passages": [HOTEL, MEALS], "users": []}
+    """Retrieval replaced by a stub and checkpoints kept in memory, so these tests need
+    no database."""
+    state: dict = {"passages": [HOTEL, MEALS], "users": [], "graph": memory_graph()}
 
     def knowledge_search(query, user, db, embedder):
         state["users"].append(user)
         return state["passages"]
 
-    monkeypatch.setattr(chat, "knowledge_search", knowledge_search)
+    monkeypatch.setattr(knowledge, "knowledge_search", knowledge_search)
     overrides[get_db] = lambda: None
     overrides[chat.get_chat_embedder] = lambda: EMBEDDER
+    overrides[chat.get_chat_graph] = lambda: state["graph"]
     yield state
 
 
-def post_chat(client: TestClient, message: str = "What are the travel limits?"):
-    return client.post("/api/chat", json={"message": message})
+def post_chat(
+    client: TestClient, message: str = "What are the travel limits?", thread_id: str | None = None
+):
+    return client.post("/api/chat", json={"message": message, "thread_id": thread_id})
 
 
 def test_chat_requires_a_session():
@@ -178,6 +200,62 @@ def test_unsupported_citations_return_502_without_details(stub_search, overrides
     assert str(HOTEL.chunk_id) not in response.text
 
 
+def questions_in(graph, user: CurrentUser, thread_id: str) -> set[str]:
+    """Every question saved in `user`'s thread `thread_id`."""
+    config = thread_config(user, uuid.UUID(thread_id))
+    # Each run's first checkpoint is taken before its input is written, so may be empty.
+    snapshots = graph.get_state_history(config)
+    return {snapshot.values["question"] for snapshot in snapshots if snapshot.values}
+
+
+def test_follow_up_messages_continue_the_same_thread(stub_search, overrides):
+    llm = FakeLLM(
+        replies=[
+            cited_reply(("Hotels are capped at $250 a night.", HOTEL, "up to $250 per night")),
+            cited_reply(("Meals are capped at $75 a day.", MEALS, "up to $75 per day")),
+        ]
+    )
+    overrides[chat.get_chat_llm] = lambda: llm
+    user = make_user()
+    client = signed_in(TestClient(app), user=user)
+
+    first = post_chat(client, "What is the hotel limit?").json()
+    second = post_chat(client, "And for meals?", thread_id=first["thread_id"]).json()
+
+    assert second["thread_id"] == first["thread_id"]
+    # Each message gets its own answer, not one carried over from the thread.
+    assert [c["text"] for c in second["claims"]] == ["Meals are capped at $75 a day."]
+    assert questions_in(stub_search["graph"], user, first["thread_id"]) == {
+        "What is the hotel limit?",
+        "And for meals?",
+    }
+
+
+def test_a_message_without_a_thread_id_starts_a_new_thread(stub_search, overrides):
+    stub_search["passages"] = []
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(replies=[])
+    client = signed_in(TestClient(app))
+
+    ids = {post_chat(client).json()["thread_id"] for _ in range(2)}
+
+    assert len(ids) == 2
+
+
+def test_another_users_thread_id_does_not_reach_their_thread(stub_search, overrides):
+    stub_search["passages"] = []
+    overrides[chat.get_chat_llm] = lambda: FakeLLM(replies=[])
+    owner, other = make_user("manager"), make_user("analyst")
+    thread_id = post_chat(signed_in(TestClient(app), user=owner), "Owner's question").json()[
+        "thread_id"
+    ]
+
+    post_chat(signed_in(TestClient(app), user=other), "Other's question", thread_id=thread_id)
+
+    graph = stub_search["graph"]
+    assert questions_in(graph, owner, thread_id) == {"Owner's question"}
+    assert questions_in(graph, other, thread_id) == {"Other's question"}
+
+
 def test_a_missing_api_key_returns_503(stub_search, monkeypatch):
     settings = Settings(jwt_secret="x" * 32, llm_provider="anthropic", anthropic_api_key=None)
     monkeypatch.setattr(chat, "get_settings", lambda: settings)
@@ -230,11 +308,13 @@ def test_citations_only_point_at_documents_the_role_may_read(
     monkeypatch.setattr(get_settings(), "retrieval_min_similarity", 0.2)
     app.dependency_overrides[chat.get_chat_embedder] = lambda: EMBEDDER
     app.dependency_overrides[chat.get_chat_llm] = lambda: FakeLLM(respond=cite_every_passage)
+    app.dependency_overrides[chat.get_chat_graph] = memory_graph
     try:
         response = post_chat(signed_in(client, role), "renewal discount for an at risk customer")
     finally:
         app.dependency_overrides.pop(chat.get_chat_embedder)
         app.dependency_overrides.pop(chat.get_chat_llm)
+        app.dependency_overrides.pop(chat.get_chat_graph)
 
     assert response.status_code == 200
     sources = {c["source"] for c in response.json()["citations"]}
