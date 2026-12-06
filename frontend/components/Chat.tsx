@@ -1,11 +1,13 @@
 "use client";
 
 // Chat with cited answers. Each answer lists its claims with numbered citations;
-// clicking one opens the exact source passage the backend checked it against.
+// clicking one opens the exact source passage the backend checked it against. An
+// answer from analytics data shows the query's rows as a table instead.
 
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 
 import Markdown from "@/components/Markdown";
+import ResultTable from "@/components/ResultTable";
 import {
   ApiError,
   getMe,
@@ -26,6 +28,7 @@ const EXAMPLE_QUESTIONS = [
   "What is the hotel limit per night in major cities?",
   "What equipment does the company provide for remote work?",
   "What is the maximum renewal discount for an at-risk customer?",
+  "How many tickets were opened last month, by priority?",
 ];
 
 // A full page load, not a client navigation: with Cache Components, Next.js keeps a
@@ -43,6 +46,8 @@ export default function Chat() {
   const nextId = useRef(0);
   // The user this conversation belongs to.
   const ownerId = useRef<string | null>(null);
+  // The backend thread for this conversation, set by the first answer.
+  const threadId = useRef<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
 
   const pending = turns.some((turn) => turn.status === "pending");
@@ -55,6 +60,7 @@ export default function Chat() {
           setTurns([]);
           setDraft("");
           setOpenCitation(null);
+          threadId.current = null;
         }
         ownerId.current = me.id;
         setUser(me);
@@ -89,7 +95,9 @@ export default function Chat() {
 
     let settled: Turn;
     try {
-      settled = { id, question, status: "answered", response: await sendChat(question) };
+      const response = await sendChat(question, threadId.current);
+      threadId.current = response.thread_id;
+      settled = { id, question, status: "answered", response };
     } catch (error) {
       if (error instanceof ApiError && error.status === 401) {
         leaveToLogin();
@@ -147,10 +155,10 @@ export default function Chat() {
           <div className="transcript" aria-live="polite">
             {turns.length === 0 && (
               <div className="empty">
-                <h2>Ask about company documents</h2>
+                <h2>Ask about company documents or support metrics</h2>
                 <p className="muted">
-                  Answers use only the documents your role can read, and every statement links to
-                  its source.
+                  Answers use only the documents and data your role can read. A statement from a
+                  document links to its source, and figures come with the query behind them.
                 </p>
                 <div className="examples">
                   {EXAMPLE_QUESTIONS.map((question) => (
@@ -171,7 +179,7 @@ export default function Chat() {
               <div key={turn.id} className="turn">
                 <div className="bubble question">{turn.question}</div>
                 {turn.status === "pending" && (
-                  <div className="bubble answer muted">Searching your documents…</div>
+                  <div className="bubble answer muted">Working on your question…</div>
                 )}
                 {turn.status === "failed" && (
                   <div className="bubble answer error" role="alert">
@@ -266,6 +274,8 @@ function Answer({
       ) : (
         <Markdown text={response.answer} />
       )}
+
+      {response.table && <ResultTable table={response.table} />}
 
       {!segments && response.claims.length > 0 && (
         <>

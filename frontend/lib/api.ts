@@ -56,6 +56,7 @@ export type Role = CurrentUser["role"];
 export type Citation = Schemas["Citation"];
 export type Claim = Schemas["Claim"];
 export type ChatResponse = Schemas["ChatResponse"];
+export type ResultTable = Schemas["ResultTable"];
 type LoginRequest = Schemas["LoginRequest"];
 type ChatRequest = Schemas["ChatRequest"];
 
@@ -73,8 +74,9 @@ export const logout = () => apiFetch<void>("/auth/logout", { method: "POST" });
 
 export const getMe = () => apiFetch<CurrentUser>("/auth/me");
 
-export const sendChat = (message: string) =>
+// threadId continues a conversation (from an earlier response); null starts a new one.
+export const sendChat = (message: string, threadId: string | null) =>
   apiFetch<ChatResponse>("/chat", {
     method: "POST",
-    body: JSON.stringify({ message } satisfies ChatRequest),
+    body: JSON.stringify({ message, thread_id: threadId } satisfies ChatRequest),
   });

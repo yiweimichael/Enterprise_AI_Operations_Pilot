@@ -8,6 +8,18 @@
             "minLength": 1,
             "title": "Message",
             "type": "string"
+          },
+          "thread_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Thread Id"
           }
         },
         "required": [
@@ -39,13 +51,29 @@
           "insufficient_evidence": {
             "title": "Insufficient Evidence",
             "type": "boolean"
+          },
+          "table": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ResultTable"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "thread_id": {
+            "format": "uuid",
+            "title": "Thread Id",
+            "type": "string"
           }
         },
         "required": [
           "answer",
           "claims",
           "insufficient_evidence",
-          "citations"
+          "citations",
+          "thread_id"
         ],
         "title": "ChatResponse",
         "type": "object"
@@ -208,6 +236,60 @@
           "password"
         ],
         "title": "LoginRequest",
+        "type": "object"
+      },
+      "ResultTable": {
+        "description": "The rows an analytics answer was written from, and the query that returned them.",
+        "properties": {
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/TableColumn"
+            },
+            "title": "Columns",
+            "type": "array"
+          },
+          "rows": {
+            "items": {
+              "items": {},
+              "type": "array"
+            },
+            "title": "Rows",
+            "type": "array"
+          },
+          "sql": {
+            "title": "Sql",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "sql",
+          "columns",
+          "rows",
+          "truncated"
+        ],
+        "title": "ResultTable",
+        "type": "object"
+      },
+      "TableColumn": {
+        "properties": {
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "type": {
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "type"
+        ],
+        "title": "TableColumn",
         "type": "object"
       },
       "ValidationError": {
@@ -387,7 +469,7 @@
             "description": "The model's answer was refused, cut off, or not backed by sources"
           },
           "503": {
-            "description": "The embedding or LLM provider is not configured"
+            "description": "The embedding or LLM provider is not configured, or the analytics service is unavailable"
           }
         },
         "security": [

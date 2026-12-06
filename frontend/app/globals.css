@@ -506,6 +506,70 @@ button:disabled {
   border: 1px solid var(--border);
 }
 
+/* An analytics answer's rows, and the SQL behind them. */
+.result {
+  margin-top: 12px;
+  white-space: normal;
+}
+
+.table-scroll {
+  max-height: 360px;
+  overflow: auto;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.result table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 14px;
+}
+
+.result th,
+.result td {
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.result th {
+  position: sticky;
+  top: 0;
+  background: var(--background);
+  font-weight: 600;
+}
+
+.result tr:last-child td {
+  border-bottom: none;
+}
+
+.result td.number {
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.result > p {
+  margin: 6px 0;
+}
+
+.sql summary {
+  width: fit-content;
+  cursor: pointer;
+  color: var(--accent);
+  font-size: 13px;
+}
+
+.sql pre {
+  margin: 6px 0 0;
+  padding: 10px;
+  overflow-x: auto;
+  border-radius: 6px;
+  background: var(--background);
+  font-size: 13px;
+  white-space: pre;
+}
+
 /* On narrow screens the passage covers the chat instead of sitting beside it. */
 @media (max-width: 760px) {
   .workspace.with-panel {

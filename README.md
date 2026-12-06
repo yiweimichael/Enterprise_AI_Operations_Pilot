@@ -14,8 +14,8 @@ A secure, permission-aware AI operations pilot for enterprise knowledge search, 
 - [x] **Phase 3: Ingestion and permission-aware retrieval.** Section-based chunking with exact source offsets, OpenAI embeddings, and vector search with the role filter inside the SQL query
 - [x] **Phase 4: Cited answers.** A `POST /api/chat` endpoint that answers with Claude's structured output, and a backend check of every citation against the retrieved passages
 - [x] **Phase 5: Minimal frontend.** Sign-in, a chat with cited answers, and a source panel that opens the exact passage. Tagged `v0.1`; see the [demo recording](docs/media/v0.1-demo.webm)
-- [ ] Phase 6: LangGraph orchestration
-- [ ] Phase 7: Analytics through MCP
+- [x] **Phase 6: LangGraph orchestration.** The chat runs as a LangGraph graph: a router node, then one workflow. The graph was built before any tools, so later workflows plug in without changes to it. Each conversation's state is checkpointed in Postgres under its `thread_id`
+- [x] **Phase 7: Analytics through MCP.** Metric questions are answered with one read-only SQL query, written by the model and run by an MCP tool. The SQL is checked with sqlglot and runs as a read-only database role chosen from the user's session. The chat shows the rows as a table with the SQL behind them, and every tool call is written to the audit log. See [Analytics Data](#analytics-data), [Analytics Tool](#analytics-tool) and [Analytics Route](#analytics-route)
 - [ ] Phase 8: CRM tickets with human approval
 - [ ] Phase 9: Stakeholder reports
 - [ ] Phase 10: MVP wrap-up
@@ -59,6 +59,8 @@ Knowledge retrieval uses authorized documents, and analytics queries use approve
 | `documents` | Source documents and the roles allowed to read them |
 | `document_chunks` | Passages with a 1024-dimension embedding (HNSW index), permissions, and their location in the source for citations |
 | `audit_logs` | Append-only record of requests, tool calls, decisions, and outcomes |
+| `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations` | LangGraph's saved state for each conversation thread (see [Orchestration](#orchestration)) |
+| `analytics.accounts`, `analytics.tickets`, `analytics.account_usage_monthly`, `analytics.data_window` | Sample business data, in its own schema. Read only through views (see [Analytics Data](#analytics-data)) |
 
 Some safety rules are enforced by the database itself, so a bug in application code cannot break them:
 
@@ -66,6 +68,7 @@ Some safety rules are enforced by the database itself, so a bug in application c
 - Changing a document's permissions updates all of its chunks in the same transaction.
 - Audit logs reject `UPDATE`, `DELETE`, and `TRUNCATE`.
 - Only the three defined roles are accepted.
+- The analytics roles can read their approved views and nothing else, and cannot write anything.
 
 ## Authentication
 
@@ -137,7 +140,8 @@ The response (fields shortened):
       "content": "## Daily limits\n- Hotel: up to $250 per night in major cities…"
     }
   ],
-  "insufficient_evidence": false
+  "insufficient_evidence": false,
+  "thread_id": "…"
 }
 ```
 
@@ -165,12 +169,188 @@ The tests check that:
 - **Answers take 2–10 seconds.** Retrieval takes under half a second; the rest is Claude writing the answer, its claims, and a quote for each citation, which is about three times the length of the answer itself. Nothing is shown until the whole answer has been checked.
 - **Codes like "L3" can get an answer rejected.** The number check treats any word with a digit as a figure. When Claude states an escalation tier ("L3") but quotes text that doesn't include it, the whole answer fails with a 502. "How do I escalate a customer issue?" hits this most of the time.
 
+## Orchestration
+
+`POST /api/chat` runs each message through a LangGraph graph ([`backend/app/workflows/graph.py`](backend/app/workflows/graph.py)):
+
+```mermaid
+flowchart LR
+    S([start]) --> Router[router]
+    Router -->|knowledge| K
+    subgraph K [knowledge workflow]
+        Retrieve[retrieve] --> Answer["answer + check citations"]
+    end
+    Router -->|analytics| A
+    subgraph A [analytics workflow]
+        Views[load_views] --> Write[write_sql] --> Run[run_sql] --> Sum[summarise]
+        Run -->|refused| Write
+    end
+    K --> E([end])
+    A --> E
+```
+
+- **Router.** Picks the workflow for the message: knowledge or analytics. The model chooses using each workflow's description. Its structured output accepts only registered names, so it cannot route anywhere else.
+- **Knowledge workflow.** Its `retrieve` and `answer` nodes are the steps described in [Cited Answers](#cited-answers), unchanged.
+- **Analytics workflow.** See [Analytics Route](#analytics-route).
+
+### Adding a workflow
+
+Because the graph exists before any tools, a later workflow (analytics, CRM, reports) needs only its own module and one line in [`registry.py`](backend/app/workflows/registry.py). The graph, router, and checkpointer stay as they are. Analytics was added this way; because it needed a new client (the MCP analytics tool), it also added that client to the run context the endpoint builds. A workflow ([`base.py`](backend/app/workflows/base.py)) has:
+
+- a name and a description, which the router shows to the model;
+- its own LangGraph subgraph, which reads `question` and must set `reply`. Everything else it needs, like the knowledge workflow's retrieved passages, stays in its own state. That state is checkpointed separately and starts empty on every run, so workflows can't read or overwrite each other's data;
+- the Pydantic classes its state holds, so checkpoints can rebuild them.
+
+The graph checks this contract when it is built. A workflow without `question` and `reply`, or with a duplicate name, stops the backend at startup rather than failing on a user's message.
+- **Threads.** The first response returns a `thread_id`, and the frontend sends it with each later message in the same conversation. After every node, the graph's state for that thread is saved to Postgres, so a conversation outlasts a page refresh or a backend restart. Phase 8 relies on this to pause a CRM action until it is approved.
+
+Some safety rules hold no matter what a request contains:
+
+- **A thread belongs to its user.** The checkpoint key is `<user id from the session>:<thread_id>`. Another user who sends the same `thread_id` gets a new thread of their own, not this one.
+- **The role is never saved in a thread.** The signed-in user, the database session, and the model clients are passed to each run as LangGraph context, which is not checkpointed. Every run uses the role from the current session.
+- **Each message starts with a clean slate.** Per-message fields are reset at the start of every run, so a thread can never return the previous message's answer.
+- **Checkpoints can only rebuild known types.** By default, LangGraph rebuilds whatever Python class a checkpoint names. Here the serializer accepts only plain data and the state's own classes. Someone who could write to the checkpoint tables still could not make the backend import or run other code.
+
+The checkpoint tables belong to `langgraph-checkpoint-postgres`, which versions them itself. Migration `0003` creates them with the library's own `setup()`, so the backend never changes the schema at startup. If a library upgrade adds table migrations, a test fails until a new Alembic revision applies them.
+
+The tests check that:
+
+- a follow-up message with a `thread_id` continues the same thread and gets its own answer;
+- a message without a `thread_id` starts a new thread;
+- another user's `thread_id` does not reach that user's thread;
+- a thread saved to Postgres reads back after a restart, with its answer and passages as their own types rather than plain dicts, and the passages only in the workflow's state;
+- a test workflow plugs in through its definition alone, and the router sends a message to it through the model; a workflow name the router was not offered is rejected.
+
+### Known limitations
+
+- **Answers do not use earlier messages yet.** The thread keeps every message, but the knowledge workflow answers each question on its own. "And for meals?" after a question about hotels is searched as written.
+- **Old threads are never deleted.** There is no retention policy for checkpoints yet. Each run saves the retrieved passages, so threads grow with use.
+
+## Analytics Data
+
+Metric questions will be answered with text-to-SQL: the model writes one `SELECT` and the MCP analytics tool runs it. This section covers everything that SQL can touch: the data, the views it may read, and the database roles it runs as. [Analytics Tool](#analytics-tool) covers the tool that runs it.
+
+**Why text-to-SQL, not a fixed metric catalog.** The tool's safety checks (one statement, read-only, approved views only) only mean something if the SQL comes from the model. A catalog's benefit is kept another way: each metric is defined once, in a view, so a query selects a column such as `first_response_sla_met` or `at_risk` instead of working out the rule again.
+
+| View | One row per | Readable by |
+|---|---|---|
+| `analytics.v_ticket_facts` | Ticket: priority, status, response and resolution times, whether each target was met, escalation, and the account's segment and region. No account name or revenue | all roles |
+| `analytics.v_ticket_monthly` | Month and priority: tickets opened and resolved, the share that met each target, median resolution hours, escalations | all roles |
+| `analytics.v_account_health` | Account: ARR, renewal date, the three risk signals, `at_risk` and its reasons | manager, admin |
+| `analytics.v_data_window` | A single row: the period the data covers and its "as of" date | all roles |
+
+- **Definitions come from the documents.** Response and resolution targets are the ones in the Ticket Handling Guide, and the risk signals are the three in the Customer Retention Playbook, so a metric and the policy it is measured against agree. Each view and column has a description stored in the database, for the tool to show the model.
+- **Two database roles.** `analytics_reader` can read the ticket views. `analytics_account_reader` can also read `v_account_health`. The backend will choose the role from the signed-in user's session, never from the model. Because they are separate roles, an analyst's query for account revenue fails in the database even if the tool's own checks are bypassed. Neither role can write, read the underlying tables, or read the app's tables. The migration creates the roles unable to sign in; `scripts.seed` gives each one the password from its URL in `.env`.
+- **A fixed data window.** The data covers 2025-12-01 to 2026-11-30, and `as_of_date` (2026-12-01) stands in for today. "Last month" is always November 2026, so answers do not drift and the tests assert exact numbers.
+- **Business-day arithmetic is not in SQL.** Each ticket's due times are computed when the data is generated and stored with the ticket.
+
+The demo questions, and the answers the dataset gives:
+
+| Question | Role | Answer |
+|---|---|---|
+| How many tickets were opened last month, by priority? | all | P1: 2, P2: 23, P3: 57, P4: 54 |
+| What share of P1 tickets got a first response within target last quarter? | all | 13 of 14 (92.9%) |
+| How has median P2 resolution time changed over the last six months? | all | From 13.4 hours in June to 28.4 in November |
+| Which accounts are at risk, and how much ARR renews from them in the next 90 days? | manager, admin | 9 accounts; 5 renew within 90 days, with $2,673,000 ARR |
+| The same question, asked by an analyst | analyst | Permission denied by the database |
+
+The tests check that:
+
+- across every table and view in the database, each role can read exactly its approved views and has no write privilege;
+- run as either role, inserts, updates, deletes, `TRUNCATE`, `DROP`, and `CREATE` fail, as do reads of the underlying tables and of `users`, `document_chunks`, and `audit_logs`;
+- the views apply the documents' definitions at their boundaries: a usage drop of exactly 30% is not a risk signal and 31% is, two urgent tickets in the quarter are not and three are, and a ticket still within its target counts as neither met nor missed;
+- each demo question returns the answer above, and the committed data files are exactly what the generator writes.
+
+The permission tests were confirmed to fail when a grant is loosened.
+
+## Analytics Tool
+
+The MCP server ([`mcp_server/`](mcp_server/)) offers two tools, and the backend calls them through [`mcp_client.py`](backend/app/integrations/mcp_client.py). The chat's [analytics route](#analytics-route) is their only caller.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `analytics_schema` | `role` | The views that role may query, with each column's type and description, and the "as of" date |
+| `analytics_query` | `sql`, `role` | The SQL that was run, the columns, the rows, and whether the rows were cut off at the limit |
+
+A query passes two independent layers. Either one alone stops a write or a read outside the approved views.
+
+**1. The SQL check** ([`safety.py`](mcp_server/safety.py)). The SQL is parsed with sqlglot and refused unless all of these hold:
+
+- it is exactly one statement, and that statement is a `SELECT`, or a `UNION`, `INTERSECT` or `EXCEPT` of them;
+- nothing inside it writes, locks rows, or changes a setting: no `INSERT`, `UPDATE`, `DELETE`, `SELECT ... INTO`, `FOR UPDATE`, `SET`, and so on, at any depth, including inside a `WITH` query;
+- every table it reads is an approved view for the caller's role, or a `WITH` query defined in the same statement. A `WITH` query cannot be used to hide a table of the same name in another part of the statement;
+- every function is on an allowlist of aggregates, window functions, and number, date, text and array functions. This keeps out functions that read files, sleep, or change settings (`pg_read_file`, `pg_sleep`, `set_config`), and functions used in place of a table;
+- it does not read the clock. `now()` and `current_date` are refused with a hint to use `as_of_date`, because the dataset has a fixed window.
+
+The tool then runs the SQL sqlglot writes back out from what it parsed, not the text it was sent, so the statement that was checked is the statement that runs. A refusal says why, in a sentence the model can act on.
+
+**2. The database.** The tool connects as `analytics_reader` or `analytics_account_reader`, chosen from the `role` argument. Each call opens its own connection, with:
+
+- the role's own grants: `SELECT` on its approved views and nothing else;
+- a read-only transaction;
+- a statement timeout (`ANALYTICS_STATEMENT_TIMEOUT_MS`, 5 seconds by default);
+- a row limit (`ANALYTICS_MAX_ROWS`, 200 by default). The tool reads one row more than the limit through a server-side cursor, so a larger result is cut off and marked `truncated` without being loaded into memory.
+
+**Who may call the server.** The tools trust the `role` argument, so the server must only be reachable by the backend. Every MCP request needs the shared secret `MCP_AUTH_TOKEN` as a bearer token, and anything else gets a 401. `/healthz` is open. The backend sets `role` from the signed-in user's session; the model writes only the SQL.
+
+**The backend client.** `AnalyticsClient` has two methods, `describe(role)` and `query(sql, role)`, and returns typed results. It raises `QueryRejected` with the tool's reason when a query is refused or fails, so the workflow can show the reason to the model for another attempt, and `AnalyticsUnavailable` when the server cannot be reached, refuses the token, or crashes. A crash's details stay in the server's log.
+
+The tests check that:
+
+- the five demo questions return their expected rows through the tool;
+- the real server, started on a local port and called over HTTP with the backend's client, returns rows to a manager, refuses the same query from an analyst, and rejects a write with its reason;
+- writes, multiple statements, and views outside the approved list are refused by the SQL check, each with its reason, along with locks, clock functions, functions off the allowlist, and SQL that does not parse;
+- with the SQL check skipped, the database still refuses: a write, a read of an underlying table or an app table, and an analyst's read of `v_account_health` all fail, and the analyst's role cannot switch to the other role;
+- a slow query is stopped at the timeout and a long result is cut off at the row limit;
+- the tool's list of approved views is exactly what each database role has been granted;
+- a request with no token or the wrong one gets a 401, and the backend's client reports the service as unavailable.
+
+Each check in `safety.py` was removed in turn to confirm that tests fail without it.
+
+### Known limitations
+
+- **Each call takes about 0.3 to 0.5 seconds locally.** The client opens a new MCP session for every call, and the tool opens a new database connection. Neither is pooled yet.
+- **The server trusts its caller for the role.** One shared secret stands in for the backend's identity. The server cannot tell which user a request is for, and it does not check that `role` matches a real session.
+- **Temporary tables.** Both analytics roles keep PostgreSQL's default right to create temporary tables. The tool's read-only transaction blocks it; a direct connection as either role does not.
+
+## Analytics Route
+
+The router sends a metric question to the analytics workflow ([`analytics.py`](backend/app/workflows/analytics.py)), which has four steps:
+
+```text
+load_views -> write_sql -> run_sql -> summarise
+                 ^            |
+                 +-- refused -+
+```
+
+1. **`load_views`** asks the tool which views the signed-in user's role may query.
+2. **`write_sql`** has the model write one `SELECT` from those views' columns and descriptions. The model can instead say the views do not cover the question, and then no query runs.
+3. **`run_sql`** sends the SQL to the tool with the user's role. If the tool refuses it, the reason goes back to the model for another attempt, up to three in total.
+4. **`summarise`** has the model write a short answer from the rows.
+
+The reply carries the answer, the rows, and the SQL the tool ran. The chat shows the rows as a table under the answer, with the SQL in a block that starts closed.
+
+- **The role never comes from the model.** Both tool calls use the role in the session cookie. An analyst is not shown `v_account_health`, so the model usually declines a revenue question; if it tries anyway, the tool and the database both refuse.
+- **The table is the evidence.** The summary is the model's reading of the rows and is not checked against them, so the rows and the SQL are always shown with it.
+- **Failures.** When every attempt is refused, the user gets a fixed "could not answer" reply and the tool's reasons stay in the log. When the MCP server is down or not configured, an analytics question returns 503; document questions still work.
+- **Every tool call is audited.** The endpoint wraps the analytics client ([`audit.py`](backend/app/services/audit.py)), so the workflow cannot call a tool without a row being written to `audit_logs`. Each row has the user, the tool, its arguments (the SQL and the role), the outcome (`ok`, `rejected` or `failed`), and the thread. For a query that ran, it also has the SQL as run, the row count and the duration, but not the rows. The row is committed straight after the call, so it is kept when the request later fails. If the row cannot be written, the request fails and the tool's result is not used.
+- **Values are rendered as text.** Cell values come from the database and the SQL from the model, so neither is rendered as Markdown or HTML.
+
+The tests script the model and the analytics service, and check the reply's rows and SQL, the role passed to the tool, the retry with the tool's reason, the attempt limit, the declined question, and the 503. They also check the audit rows for a call that ran, one that was refused and one that failed, and that a result is not used when its audit row cannot be written. The demo questions were also run once by hand with the real model and server, and returned the answers in the table above.
+
+### Known limitations
+
+- **An analytics answer takes about 10 seconds.** It makes three model calls (route, SQL, summary) one after another, and nothing is streamed.
+- **The summary can misread the rows.** Nothing compares its figures with the result.
+- **Audit rows have no trace id yet.** `trace_id` stays empty until tracing is added; the thread id is in `details`.
+- **The audit row is written after the call.** That suits a read-only query. A tool that changes something (Phase 8) needs a row before it acts as well.
+
 ## Frontend
 
 The Next.js app has two pages:
 
 - **`/login`.** Email and password sign-in through `POST /api/auth/login`. The backend sets the httpOnly session cookie, so frontend code never sees the token. A visitor who is already signed in goes straight to the chat.
-- **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`. The answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
+- **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`, with the conversation's `thread_id` after the first answer. An analytics answer is followed by its rows as a table and a collapsible SQL block (see [Analytics Route](#analytics-route)). A document answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
 
 `proxy.ts` sends visitors without a session cookie from `/` to `/login`. It does not verify the cookie, because only the backend has the signing key. An expired session is caught when `/api/auth/me` or `/api/chat` returns 401, and the user is sent back to `/login`.
 
@@ -199,14 +379,17 @@ Both files are committed. CI regenerates them and fails if either differs, so a 
 
 ## Sample Data
 
-[`data/documents/`](data/documents/) holds 16 synthetic documents for a fictional company, Corvane Systems, with mixed permissions: 9 for all roles, 4 for managers and admins, and 3 for admins only. Two of them exist to test safety rules: one contains a prompt-injection attempt, and one is restricted but answers a question an analyst might ask. See [`data/README.md`](data/README.md).
+[`data/documents/`](data/documents/) holds 16 synthetic documents for a fictional company, Corvane Systems, with mixed permissions: 9 for all roles, 4 for managers and admins, and 3 for admins only. Two of them exist to test safety rules: one contains a prompt-injection attempt, and one is restricted but answers a question an analyst might ask.
+
+[`data/analytics/`](data/analytics/) holds the analytics dataset for the same company: 40 customer accounts, 1,500 tickets over 12 months, and monthly usage. See [`data/README.md`](data/README.md).
 
 ## Getting Started
 
 **Prerequisites:** Python 3.12, Node.js 24, and Docker (Docker Desktop, or Docker Engine in WSL 2).
 
 ```bash
-# 1. Configuration: set JWT_SECRET, plus EMBEDDING_API_KEY (OpenAI) and ANTHROPIC_API_KEY for search and answers
+# 1. Configuration: set JWT_SECRET and MCP_AUTH_TOKEN, plus EMBEDDING_API_KEY (OpenAI) and ANTHROPIC_API_KEY
+#    for search and answers. Change the two analytics passwords if the database is not local-only.
 cp .env.example .env
 
 # 2. Database
@@ -241,9 +424,11 @@ The frontend proxies `/api/*` to the backend, so the browser talks to a single o
 
 | Command | What it does |
 |---|---|
-| `python -m scripts.seed` | Adds or updates the demo users and documents. Keeps any other data. Safe to run repeatedly. |
+| `python -m scripts.seed` | Adds or updates the demo users and documents, reloads the analytics dataset, and sets the analytics roles' passwords from `.env`. Keeps any other data. Safe to run repeatedly. |
 | `python -m scripts.reset_db` | Deletes all data, reruns every migration, and seeds. Refuses to run unless `DATABASE_URL` points at `localhost`. Run `scripts.ingest` afterward to restore the chunks. |
 | `python -m scripts.ingest` | Seeds, then chunks and embeds every document. Only new or changed chunks are embedded. Safe to run repeatedly. |
+| `python -m scripts.seed_analytics` | Replaces the analytics tables with the files in `data/analytics/`, and sets the analytics roles' passwords from `.env`. Always loads the same rows. |
+| `python -m scripts.generate_analytics` | Rewrites the files in `data/analytics/`. Needed only to change the dataset. Needs no database. |
 | `alembic upgrade head` | Applies new migrations. |
 | `python -m scripts.export_openapi` | Writes the API schema to `frontend/openapi.json`. Run `npm run gen:api` in `frontend/` afterward. Needs no database. |
 
@@ -253,7 +438,7 @@ These are the same checks CI runs on every push and pull request:
 
 ```bash
 cd backend && ruff check . && ruff format --check . && pytest       # needs the database running
-cd mcp_server && ruff check . && ruff format --check . && pytest
+cd mcp_server && ruff check . && ruff format --check . && pytest   # needs the database running and seeded
 cd frontend && npm run lint && npm run gen:api && npm run typecheck && npm test
 ```
 

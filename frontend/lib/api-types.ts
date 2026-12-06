@@ -120,6 +120,8 @@ export interface components {
         ChatRequest: {
             /** Message */
             message: string;
+            /** Thread Id */
+            thread_id?: string | null;
         };
         /** ChatResponse */
         ChatResponse: {
@@ -131,6 +133,12 @@ export interface components {
             claims: components["schemas"]["Claim"][];
             /** Insufficient Evidence */
             insufficient_evidence: boolean;
+            table?: components["schemas"]["ResultTable"] | null;
+            /**
+             * Thread Id
+             * Format: uuid
+             */
+            thread_id: string;
         };
         /**
          * Citation
@@ -203,6 +211,27 @@ export interface components {
             email: string;
             /** Password */
             password: string;
+        };
+        /**
+         * ResultTable
+         * @description The rows an analytics answer was written from, and the query that returned them.
+         */
+        ResultTable: {
+            /** Columns */
+            columns: components["schemas"]["TableColumn"][];
+            /** Rows */
+            rows: unknown[][];
+            /** Sql */
+            sql: string;
+            /** Truncated */
+            truncated: boolean;
+        };
+        /** TableColumn */
+        TableColumn: {
+            /** Name */
+            name: string;
+            /** Type */
+            type: string;
         };
         /** ValidationError */
         ValidationError: {
@@ -342,7 +371,7 @@ export interface operations {
                 };
                 content?: never;
             };
-            /** @description The embedding or LLM provider is not configured */
+            /** @description The embedding or LLM provider is not configured, or the analytics service is unavailable */
             503: {
                 headers: {
                     [name: string]: unknown;
