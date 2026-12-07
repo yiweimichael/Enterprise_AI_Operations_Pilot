@@ -2,7 +2,8 @@
 
 The message runs through the chat graph (app/workflows/graph.py), whose state is
 checkpointed per conversation thread. The router sends it to one workflow: a cited
-answer from documents, or figures from an analytics query. Non-streaming for now: the
+answer from documents, figures from an analytics query, or a ticket change that is
+drafted and then waits for approval (see app/approvals.py). Non-streaming for now: the
 response is sent once the answer is complete and checked. The user's role comes from
 the session cookie, so the documents searched and the analytics views queried are
 limited to what that role may read.
@@ -11,6 +12,7 @@ limited to what that role may read.
 import functools
 import logging
 import uuid
+from dataclasses import dataclass
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -24,12 +26,17 @@ from app.integrations.llm import LLM, LLMError, get_llm
 from app.integrations.mcp_client import (
     AnalyticsClient,
     AnalyticsUnavailable,
+    CrmClient,
     UnconfiguredAnalyticsClient,
+    UnconfiguredCrmClient,
     get_analytics_client,
+    get_crm_client,
 )
 from app.models import EMBEDDING_DIMENSIONS
-from app.schemas import ChatRequest, ChatResponse
-from app.services.audit import AuditedAnalyticsClient
+from app.schemas import ChatRequest, ChatResponse, CurrentUser
+from app.services import approvals
+from app.services.audit import AuditedAnalyticsClient, AuditedCrmClient
+from app.workflows.crm import APPROVAL_REQUEST_ID
 from app.workflows.graph import ChatGraph, thread_config
 from app.workflows.state import ChatContext, new_turn
 
@@ -68,6 +75,50 @@ def get_chat_analytics() -> AnalyticsClient:
         return UnconfiguredAnalyticsClient(str(error))
 
 
+@functools.cache
+def get_chat_crm() -> CrmClient:
+    try:
+        return get_crm_client(get_settings())
+    except ValueError as error:
+        return UnconfiguredCrmClient(str(error))
+
+
+@dataclass(frozen=True)
+class ChatServices:
+    """The model and tool clients a run of the chat graph needs."""
+
+    embedder: Embedder
+    llm: LLM
+    analytics: AnalyticsClient
+    crm: CrmClient
+
+
+def get_chat_services(
+    embedder: Annotated[Embedder, Depends(get_chat_embedder)],
+    llm: Annotated[LLM, Depends(get_chat_llm)],
+    analytics: Annotated[AnalyticsClient, Depends(get_chat_analytics)],
+    crm: Annotated[CrmClient, Depends(get_chat_crm)],
+) -> ChatServices:
+    return ChatServices(embedder=embedder, llm=llm, analytics=analytics, crm=crm)
+
+
+def run_context(
+    services: ChatServices, db: Session, user: CurrentUser, thread_id: uuid.UUID
+) -> ChatContext:
+    """The context for one run of `user`'s thread, whether a new message or a resume."""
+    return ChatContext(
+        user=user,
+        db=db,
+        embedder=services.embedder,
+        llm=services.llm,
+        # Every analytics tool call in this run is written to audit_logs.
+        analytics=AuditedAnalyticsClient(services.analytics, db, user, thread_id),
+        # Likewise every CRM tool call.
+        crm=AuditedCrmClient(services.crm, db),
+        thread_id=thread_id,
+    )
+
+
 def get_chat_graph(request: Request) -> ChatGraph:
     """The graph compiled at startup with the Postgres checkpointer (see app.main)."""
     return request.app.state.chat_graph
@@ -90,24 +141,19 @@ def chat(
     body: ChatRequest,
     user: CurrentUserDep,
     db: Annotated[Session, Depends(get_db)],
-    embedder: Annotated[Embedder, Depends(get_chat_embedder)],
-    llm: Annotated[LLM, Depends(get_chat_llm)],
-    analytics: Annotated[AnalyticsClient, Depends(get_chat_analytics)],
+    services: Annotated[ChatServices, Depends(get_chat_services)],
     graph: Annotated[ChatGraph, Depends(get_chat_graph)],
 ) -> ChatResponse:
     thread_id = body.thread_id or uuid.uuid4()
+    if body.thread_id is not None:
+        # A new message replaces a ticket change still waiting for approval in this
+        # thread: it is cancelled, and can no longer be approved.
+        approvals.cancel_pending(db, user.id, thread_id)
     try:
         state = graph.invoke(
             new_turn(body.message),
             thread_config(user, thread_id),
-            context=ChatContext(
-                user=user,
-                db=db,
-                embedder=embedder,
-                llm=llm,
-                # Every analytics tool call in this request is written to audit_logs.
-                analytics=AuditedAnalyticsClient(analytics, db, user, thread_id),
-            ),
+            context=run_context(services, db, user, thread_id),
         )
     except LLMError:
         # Details (which claim failed and why) are for the logs, not the user.
@@ -123,7 +169,13 @@ def chat(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             "Analytics is unavailable right now. Please try again later.",
         ) from None
-    reply = state["reply"]
+    interrupts = state.get("__interrupt__")
+    if interrupts:
+        # The CRM workflow paused for approval: reply with the request it stored.
+        request_id = uuid.UUID(interrupts[0].value[APPROVAL_REQUEST_ID])
+        reply = approvals.reply_for(db, approvals.load(db, request_id), user)
+    else:
+        reply = state["reply"]
     if reply is None:
         raise RuntimeError("The chat graph finished without a reply.")
     return ChatResponse(**reply.model_dump(), thread_id=thread_id)

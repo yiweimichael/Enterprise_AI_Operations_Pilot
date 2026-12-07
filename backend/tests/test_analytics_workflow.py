@@ -67,7 +67,15 @@ def draft(sql: str | None, missing: str | None = None) -> dict:
 def run(llm: FakeLLM, analytics, role: str = "manager") -> dict:
     user = CurrentUser(id=uuid.uuid4(), email="m@example.com", display_name="M", role=role)
     graph = build_chat_graph(InMemorySaver(serde=checkpoint_serializer()))
-    context = ChatContext(user=user, db=None, embedder=None, llm=llm, analytics=analytics)  # type: ignore[arg-type]
+    context = ChatContext(
+        user=user,
+        db=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        llm=llm,
+        analytics=analytics,
+        crm=None,  # type: ignore[arg-type]
+        thread_id=uuid.uuid4(),
+    )
     return graph.invoke(new_turn(QUESTION), thread_config(user, uuid.uuid4()), context=context)
 
 

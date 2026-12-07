@@ -1,4 +1,8 @@
-"""Client for the MCP server's analytics and CRM tools.
+"""Clients for the MCP server's analytics and CRM tools.
+
+The CRM workflow sends an approved ticket change to the CRM tools, with the id of
+its approval request; the tools check that approval themselves (see
+mcp_server/crm_tool.py).
 
 The analytics workflow asks the model for SQL and sends it here. The MCP server
 checks the SQL and runs it as a read-only database role chosen from the `role`
@@ -11,6 +15,7 @@ Calls are synchronous, to match the rest of the backend: each opens a connection
 the MCP server, makes one tool call, and closes it. Call them from sync code only.
 """
 
+import uuid
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import date
@@ -24,7 +29,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel, ValidationError
 
 from app.config import Settings
-from app.schemas import Role
+from app.schemas import Role, Ticket
 
 
 class AnalyticsError(RuntimeError):
@@ -99,12 +104,17 @@ class AnalyticsClient(Protocol):
         ...
 
 
-class MCPAnalyticsClient:
-    """The analytics tools of the MCP server, over streamable HTTP.
+class _MCPToolCaller:
+    """Calls one tool of the MCP server per connection, over streamable HTTP.
 
     `server` is the MCP endpoint's URL. Tests may pass an MCPServer instead, which
     is then called in-process with no network and no token.
     """
+
+    # What the service is called in error messages, and the errors to raise.
+    _service: str
+    _rejected: type[Exception]
+    _unavailable: type[Exception]
 
     def __init__(
         self, server: str | MCPServer, auth_token: str | None = None, timeout_seconds: float = 30.0
@@ -113,19 +123,13 @@ class MCPAnalyticsClient:
         self._auth_token = auth_token
         self._timeout_seconds = timeout_seconds
 
-    def describe(self, role: Role) -> AnalyticsSchema:
-        return self._call("analytics_schema", {"role": role}, AnalyticsSchema)
-
-    def query(self, sql: str, role: Role) -> QueryResult:
-        return self._call("analytics_query", {"sql": sql, "role": role}, QueryResult)
-
     def _call[T: BaseModel](self, tool: str, arguments: dict[str, Any], result_type: type[T]) -> T:
         try:
             result = anyio.run(self._call_tool, tool, arguments)
         except Exception as error:
             # Connection refused, a timeout, a 401 for a wrong token, a protocol error.
-            raise AnalyticsUnavailable(
-                f"The analytics service could not be reached ({_describe(error)})."
+            raise self._unavailable(
+                f"The {self._service} service could not be reached ({_describe(error)})."
             ) from error
 
         if result.is_error:
@@ -134,13 +138,13 @@ class MCPAnalyticsClient:
             # "Error executing tool <name>: <reason>", and a crash as the prefix alone.
             prefix = f"Error executing tool {tool}: "
             if message.startswith(prefix):
-                raise QueryRejected(message.removeprefix(prefix))
-            raise AnalyticsUnavailable("The analytics service failed to handle the request.")
+                raise self._rejected(message.removeprefix(prefix))
+            raise self._unavailable(f"The {self._service} service failed to handle the request.")
         try:
             return result_type.model_validate(result.structured_content)
         except ValidationError as error:
-            raise AnalyticsUnavailable(
-                f"The analytics service returned an unexpected {tool} result."
+            raise self._unavailable(
+                f"The {self._service} service returned an unexpected {tool} result."
             ) from error
 
     async def _call_tool(self, tool: str, arguments: dict[str, Any]):
@@ -161,6 +165,85 @@ class MCPAnalyticsClient:
             Client(streamable_http_client(self._server, http_client=http_client)) as client,
         ):
             yield client
+
+
+class MCPAnalyticsClient(_MCPToolCaller):
+    """The analytics tools of the MCP server."""
+
+    _service = "analytics"
+    _rejected = QueryRejected
+    _unavailable = AnalyticsUnavailable
+
+    def describe(self, role: Role) -> AnalyticsSchema:
+        return self._call("analytics_schema", {"role": role}, AnalyticsSchema)
+
+    def query(self, sql: str, role: Role) -> QueryResult:
+        return self._call("analytics_query", {"sql": sql, "role": role}, QueryResult)
+
+
+class CrmError(RuntimeError):
+    """A CRM tool call did not write a ticket."""
+
+
+class ActionRejected(CrmError):
+    """The CRM tool refused the action: it was not approved, its payload is not the
+    approved one, or the ticket has changed since. Trying again will not help."""
+
+
+class CrmUnavailable(CrmError):
+    """The MCP server could not be reached, refused the caller, or failed. The action
+    may be tried again: the tool applies an approval at most once."""
+
+
+class TicketResult(BaseModel):
+    ticket: Ticket
+    # True when the approval had already been carried out: nothing was written now.
+    already_applied: bool
+
+
+class CrmClient(Protocol):
+    def create_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        """Create the ticket approval request `approval_id` was approved for.
+
+        `payload` is the approved payload; the tool checks both for itself. Raises
+        ActionRejected if it refuses, and CrmUnavailable if it cannot be used.
+        """
+        ...
+
+    def update_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        """Apply the ticket update approval request `approval_id` was approved for."""
+        ...
+
+
+class MCPCrmClient(_MCPToolCaller):
+    """The CRM tools of the MCP server."""
+
+    _service = "CRM"
+    _rejected = ActionRejected
+    _unavailable = CrmUnavailable
+
+    def create_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        return self._call("crm_create_ticket", _crm_arguments(approval_id, payload), TicketResult)
+
+    def update_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        return self._call("crm_update_ticket", _crm_arguments(approval_id, payload), TicketResult)
+
+
+def _crm_arguments(approval_id: uuid.UUID, payload: dict[str, Any]) -> dict[str, Any]:
+    return {"approval_id": str(approval_id), "payload": payload}
+
+
+class UnconfiguredCrmClient:
+    """Stands in when the MCP server's settings are missing: every call says so."""
+
+    def __init__(self, reason: str) -> None:
+        self._reason = reason
+
+    def create_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        raise CrmUnavailable(self._reason)
+
+    def update_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        raise CrmUnavailable(self._reason)
 
 
 class UnconfiguredAnalyticsClient:
@@ -227,3 +310,12 @@ def get_analytics_client(settings: Settings) -> AnalyticsClient:
             "MCP_AUTH_TOKEN is not set. Add the secret shared with the MCP server to .env."
         )
     return MCPAnalyticsClient(settings.mcp_server_url, token)
+
+
+def get_crm_client(settings: Settings) -> CrmClient:
+    token = settings.mcp_auth_token.get_secret_value() if settings.mcp_auth_token else ""
+    if not token:
+        raise ValueError(
+            "MCP_AUTH_TOKEN is not set. Add the secret shared with the MCP server to .env."
+        )
+    return MCPCrmClient(settings.mcp_server_url, token)

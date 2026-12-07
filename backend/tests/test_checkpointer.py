@@ -68,6 +68,8 @@ def test_a_thread_is_still_there_after_a_restart(monkeypatch):
                 embedder=None,  # type: ignore[arg-type]
                 llm=llm,
                 analytics=None,  # type: ignore[arg-type]
+                crm=None,  # type: ignore[arg-type]
+                thread_id=uuid.uuid4(),
             )
             reply = graph.invoke(new_turn("What is the hotel limit?"), config, context=context)[
                 "reply"

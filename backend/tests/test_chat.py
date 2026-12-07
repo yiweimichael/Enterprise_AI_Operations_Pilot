@@ -15,6 +15,7 @@ from app.integrations.llm import FakeLLM
 from app.main import app
 from app.models import EMBEDDING_DIMENSIONS
 from app.schemas import ChatResponse, CurrentUser, Passage
+from app.services import approvals
 from app.workflows import knowledge
 from app.workflows.checkpointer import checkpoint_serializer
 from app.workflows.graph import build_chat_graph, thread_config
@@ -92,6 +93,8 @@ def stub_search(monkeypatch, overrides) -> Iterator[dict]:
         return state["passages"]
 
     monkeypatch.setattr(knowledge, "knowledge_search", knowledge_search)
+    # With no database, there are no pending approval requests for a follow-up to cancel.
+    monkeypatch.setattr(approvals, "cancel_pending", lambda db, requester_id, thread_id: [])
     overrides[get_db] = lambda: None
     overrides[chat.get_chat_embedder] = lambda: EMBEDDER
     overrides[chat.get_chat_graph] = lambda: state["graph"]

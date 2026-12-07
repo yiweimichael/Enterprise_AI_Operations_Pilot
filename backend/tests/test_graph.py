@@ -44,12 +44,20 @@ ECHO = Workflow(name="echo", description="Repeats the message back.", graph=echo
 
 def run(workflows, llm: FakeLLM, question: str = "Say hello") -> dict:
     graph = build_chat_graph(InMemorySaver(serde=checkpoint_serializer(workflows)), workflows)
-    context = ChatContext(user=USER, db=None, embedder=None, llm=llm, analytics=None)  # type: ignore[arg-type]
+    context = ChatContext(
+        user=USER,
+        db=None,  # type: ignore[arg-type]
+        embedder=None,  # type: ignore[arg-type]
+        llm=llm,
+        analytics=None,  # type: ignore[arg-type]
+        crm=None,  # type: ignore[arg-type]
+        thread_id=uuid.uuid4(),
+    )
     return graph.invoke(new_turn(question), thread_config(USER, uuid.uuid4()), context=context)
 
 
 def test_the_registered_workflows():
-    assert [workflow.name for workflow in WORKFLOWS] == ["knowledge", "analytics"]
+    assert [workflow.name for workflow in WORKFLOWS] == ["knowledge", "analytics", "crm"]
 
 
 def test_a_registered_workflow_is_routed_to_by_the_model():

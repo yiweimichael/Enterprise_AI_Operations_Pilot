@@ -1,13 +1,20 @@
-"""Audit log of tool calls: who called which tool, with what, and what came of it.
+"""Audit log: who did what, with what, and what came of it.
 
-Every tool call is recorded, read-only ones included. `AuditedAnalyticsClient` wraps
-the analytics client the chat endpoint hands to the graph, so a workflow has no way
-to call the tool without a record being written.
+Two kinds of event are written to audit_logs, which is append-only:
 
-A record is written and committed after the call, whether it returned, was refused,
-or failed, so it survives a request that goes on to fail. If the record cannot be
-written, the error is raised in place of the tool's result: no result is used
-without its record. Result rows are not stored, only how many there were.
+- `tool_call`: every call to an MCP tool, read-only ones included. The clients the
+  endpoints hand to the graph are wrapped (`AuditedAnalyticsClient`,
+  `AuditedCrmClient`), so a workflow has no way to call a tool without a record.
+- `approval_*`: each step of a ticket change (see app/services/approvals.py):
+  requested, cancelled, approved or rejected, a refused attempt to decide, and
+  executed or failed.
+
+A tool call's record is written and committed after the call, whether it returned,
+was refused, or failed, so it survives a request that goes on to fail. If the
+record cannot be written, the error is raised in place of the tool's result: no
+result is used without its record. Result rows are not stored, only how many there
+were. An approval step's record is committed in the same transaction as the step,
+so neither exists without the other.
 """
 
 import uuid
@@ -17,26 +24,38 @@ from typing import Any
 from sqlalchemy.orm import Session
 
 from app.integrations.mcp_client import (
+    ActionRejected,
     AnalyticsClient,
     AnalyticsSchema,
+    CrmClient,
     QueryRejected,
     QueryResult,
+    TicketResult,
 )
-from app.models import AuditLog
+from app.models import ApprovalRequest, AuditLog
 from app.schemas import CurrentUser, Role
 
 TOOL_CALL = "tool_call"
 
 
+def record(
+    db: Session, actor_id: uuid.UUID | None, event_type: str, details: dict[str, Any]
+) -> None:
+    """Add an audit event to the session. The caller commits it with the change it
+    records."""
+    db.add(AuditLog(actor_id=actor_id, event_type=event_type, details=details))
+
+
 def record_tool_call(
     db: Session,
-    user: CurrentUser,
-    thread_id: uuid.UUID,
+    actor_id: uuid.UUID | None,
     tool: str,
     arguments: dict[str, Any],
     outcome: str,
     result: dict[str, Any],
+    **context: Any,
 ) -> None:
+    """Write and commit the record of one tool call. `context` is added to its details."""
     details = {
         "tool": tool,
         "arguments": arguments,
@@ -44,11 +63,9 @@ def record_tool_call(
         # or "failed" (the tool could not be used).
         "outcome": outcome,
         "result": result,
-        "thread_id": str(thread_id),
-        # The role at the time of the call; the user's role can change later.
-        "actor_role": user.role,
+        **context,
     }
-    db.add(AuditLog(actor_id=user.id, event_type=TOOL_CALL, details=details))
+    record(db, actor_id, TOOL_CALL, details)
     db.commit()
 
 
@@ -104,4 +121,74 @@ class AuditedAnalyticsClient:
     def _record(
         self, tool: str, arguments: dict[str, Any], outcome: str, result: dict[str, Any]
     ) -> None:
-        record_tool_call(self._db, self._user, self._thread_id, tool, arguments, outcome, result)
+        record_tool_call(
+            self._db,
+            self._user.id,
+            tool,
+            arguments,
+            outcome,
+            result,
+            thread_id=str(self._thread_id),
+            # The role at the time of the call; the user's role can change later.
+            actor_role=self._user.role,
+        )
+
+
+class AuditedCrmClient:
+    """A CrmClient that records every call.
+
+    The actor is the approver of the request being carried out: the person whose
+    decision released the write. The requester is in the details. A call for a
+    request that does not exist or has no approver is recorded with no actor.
+    """
+
+    def __init__(self, client: CrmClient, db: Session) -> None:
+        self._client = client
+        self._db = db
+
+    def create_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        return self._call("crm_create_ticket", self._client.create_ticket, approval_id, payload)
+
+    def update_ticket(self, approval_id: uuid.UUID, payload: dict[str, Any]) -> TicketResult:
+        return self._call("crm_update_ticket", self._client.update_ticket, approval_id, payload)
+
+    def _call(
+        self,
+        tool: str,
+        call: Callable[[uuid.UUID, dict[str, Any]], TicketResult],
+        approval_id: uuid.UUID,
+        payload: dict[str, Any],
+    ) -> TicketResult:
+        try:
+            result = call(approval_id, payload)
+        except Exception as error:
+            outcome = "rejected" if isinstance(error, ActionRejected) else "failed"
+            self._record(tool, approval_id, payload, outcome, {"reason": str(error)})
+            raise
+        summary = {
+            "ticket_id": result.ticket.id,
+            "ticket_version": result.ticket.version,
+            "already_applied": result.already_applied,
+        }
+        self._record(tool, approval_id, payload, "ok", summary)
+        return result
+
+    def _record(
+        self,
+        tool: str,
+        approval_id: uuid.UUID,
+        payload: dict[str, Any],
+        outcome: str,
+        result: dict[str, Any],
+    ) -> None:
+        request = self._db.get(ApprovalRequest, approval_id, populate_existing=True)
+        record_tool_call(
+            self._db,
+            request.approver_id if request else None,
+            tool,
+            {"approval_id": str(approval_id), "payload": payload},
+            outcome,
+            result,
+            thread_id=str(request.thread_id) if request else None,
+            requested_by=str(request.requester_id) if request else None,
+        )

@@ -10,6 +10,7 @@ model and tool clients. Keeping the user in context means a resumed thread alway
 the role of whoever is signed in now, never a role saved in an old checkpoint.
 """
 
+import uuid
 from dataclasses import dataclass
 from typing import TypedDict
 
@@ -17,7 +18,7 @@ from sqlalchemy.orm import Session
 
 from app.integrations.embeddings import Embedder
 from app.integrations.llm import LLM
-from app.integrations.mcp_client import AnalyticsClient
+from app.integrations.mcp_client import AnalyticsClient, CrmClient
 from app.schemas import ChatReply, CurrentUser
 
 
@@ -45,3 +46,6 @@ class ChatContext:
     embedder: Embedder
     llm: LLM
     analytics: AnalyticsClient
+    crm: CrmClient
+    # The conversation this run belongs to, without the user id the checkpoint key adds.
+    thread_id: uuid.UUID

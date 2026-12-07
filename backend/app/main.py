@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Response, status
 from sqlalchemy import text
 
-from app import auth, chat
+from app import approvals, auth, chat
 from app.config import get_settings
 from app.database import engine
 from app.workflows.checkpointer import open_checkpointer
@@ -25,6 +25,7 @@ app = FastAPI(title="Enterprise AI Operations Pilot API", lifespan=lifespan)
 # The frontend proxies /api/* here (see frontend/next.config.ts).
 app.include_router(auth.router, prefix="/api")
 app.include_router(chat.router, prefix="/api")
+app.include_router(approvals.router, prefix="/api")
 
 
 @app.get("/healthz")
