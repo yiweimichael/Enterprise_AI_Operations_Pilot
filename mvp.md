@@ -12,7 +12,7 @@ a) **Knowledge Research:** The user asks a question, and the system retrieves au
 
 b) **Analytics Query:** The user asks a business question, and the system calls a read-only SQL tool to retrieve relevant metrics.
 
-c) **CRM Ticket Action:** The user asks to create or update a ticket. The system prepares the action and waits for human approval before executing it.
+c) **CRM Ticket Action:** The user asks to create or update a ticket. The system prepares the action and waits for a different person, a manager or admin, to approve it before executing it.
 
 d) **Stakeholder Report:** The system combines document evidence and analytics results into a cited report.
 
@@ -37,7 +37,7 @@ d) **Stakeholder Report:** The system combines document evidence and analytics r
 ### MVP Features: CRM Ticket Action
 
 - CRM ticket tool that creates or updates simulated tickets
-- Human approval before any ticket write action
+- Approval by a second person before any ticket write action: a manager or admin who is not the requester
 - Approval view shows the exact proposed ticket data (with a before→after diff for updates); edits create a new approval request
 - Pending approvals persist across page refreshes and service restarts
 - Audit record of the proposed action, approval decision, and result
@@ -56,7 +56,7 @@ d) **Stakeholder Report:** The system combines document evidence and analytics r
 
 - **Read-only analytics:** The SQL tool can query only approved views and rejects write operations.
 
-- **Human approval for CRM writes:** Ticket changes execute only after user approval; changed details require new approval.
+- **Human approval for CRM writes:** Ticket changes execute only after a manager or admin other than the requester approves them. No one can approve their own request, admins included. Changed details require new approval.
 
 - **Audit logging:** The system records CRM action requests, approval decisions, and execution outcomes.
 
@@ -66,7 +66,7 @@ An Operations Analyst signs in and asks a question about company policy. The pil
 
 The analyst can then ask for an operational metric. The pilot uses a read-only SQL tool to retrieve and summarize the result.
 
-Finally, the analyst can request a CRM ticket action. The pilot prepares the ticket details, waits for approval, and executes the action only after approval.
+Finally, the analyst can request a CRM ticket action. The pilot prepares the ticket details and waits. A manager signs in, reviews the exact proposed change, and approves it, and only then does the pilot execute the action.
 
 ## High-Level Architecture
 

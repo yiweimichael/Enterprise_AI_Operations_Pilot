@@ -1,6 +1,5 @@
-"""ORM models: users, documents, document chunks, and audit logs.
-
-Tickets and approval requests are added in Phase 8.
+"""ORM models: users, documents, document chunks, audit logs, CRM tickets, and
+approval requests.
 """
 
 import uuid
@@ -145,3 +144,112 @@ class AuditLog(Base):
     details: Mapped[dict[str, Any]] = mapped_column(
         JSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
+
+
+TICKET_PRIORITIES = ("P1", "P2", "P3", "P4")
+TICKET_STATUSES = ("open", "in_progress", "resolved", "closed")
+APPROVAL_ACTIONS = ("create_ticket", "update_ticket")
+APPROVAL_STATUSES = ("pending", "approved", "rejected", "cancelled", "executed", "failed")
+
+
+def _in(column: str, values: tuple[str, ...]) -> str:
+    return f"{column} IN ({', '.join(repr(value) for value in values)})"
+
+
+class CrmTicket(Base):
+    """A ticket in the simulated CRM. Written only by an approved, executed request.
+
+    A database trigger raises `version` by one on every update and sets `updated_at`.
+    """
+
+    __tablename__ = "crm_tickets"
+    __table_args__ = (
+        CheckConstraint("btrim(subject) <> ''", name="ck_crm_tickets_subject"),
+        CheckConstraint(_in("priority", TICKET_PRIORITIES), name="ck_crm_tickets_priority"),
+        CheckConstraint(_in("status", TICKET_STATUSES), name="ck_crm_tickets_status"),
+        Index("ix_crm_tickets_account_id", "account_id"),
+    )
+
+    # Shown to users as CRM-1001, CRM-1002, ...
+    id: Mapped[int] = mapped_column(BigInteger, Identity(always=True, start=1001), primary_key=True)
+    # A customer account in the analytics data (ACC-1004). Not a foreign key: that
+    # data is reloaded from files.
+    account_id: Mapped[str] = mapped_column(Text, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str] = mapped_column(Text, nullable=False, server_default="")
+    priority: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="open")
+    assigned_team: Mapped[str | None] = mapped_column(Text)
+    version: Mapped[int] = mapped_column(Integer, nullable=False, server_default="1")
+    # Idempotency keys of the tool calls that created and last changed the ticket.
+    # Unique, so a repeated create call cannot make a second ticket.
+    creation_key: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), unique=True)
+    last_change_key: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True))
+    created_at: Mapped[datetime] = _created_at()
+    updated_at: Mapped[datetime] = _created_at()
+
+
+class ApprovalRequest(Base):
+    """A proposed ticket change, waiting for or holding a second person's decision.
+
+    Database rules (migration 0005): a request starts pending; only a manager or
+    admin other than the requester can decide it; the action, ticket, payload and
+    hash never change; status only moves forward; rows are never deleted.
+    """
+
+    __tablename__ = "approval_requests"
+    __table_args__ = (
+        CheckConstraint(_in("action", APPROVAL_ACTIONS), name="ck_approval_requests_action"),
+        CheckConstraint(
+            "(action = 'update_ticket') = (ticket_id IS NOT NULL)",
+            name="ck_approval_requests_ticket",
+        ),
+        CheckConstraint("jsonb_typeof(payload) = 'object'", name="ck_approval_requests_payload"),
+        CheckConstraint(
+            "payload_hash ~ '^[0-9a-f]{64}$'", name="ck_approval_requests_payload_hash"
+        ),
+        CheckConstraint(_in("status", APPROVAL_STATUSES), name="ck_approval_requests_status"),
+        CheckConstraint(
+            "approver_id <> requester_id", name="ck_approval_requests_no_self_approval"
+        ),
+        CheckConstraint(
+            "(approver_id IS NOT NULL) = (status IN ('approved', 'rejected', 'executed', 'failed'))"
+            " AND (decided_at IS NOT NULL) = (approver_id IS NOT NULL)",
+            name="ck_approval_requests_decision",
+        ),
+        CheckConstraint(
+            "(executed_at IS NOT NULL) = (status IN ('executed', 'failed'))",
+            name="ck_approval_requests_execution",
+        ),
+        CheckConstraint(
+            "(failure_reason IS NOT NULL) = (status = 'failed')",
+            name="ck_approval_requests_failure",
+        ),
+        Index("ix_approval_requests_status_created_at", "status", "created_at"),
+        Index("ix_approval_requests_requester_id", "requester_id"),
+    )
+
+    # Also the idempotency key of the tool call that executes the request.
+    id: Mapped[uuid.UUID] = _uuid_pk()
+    requester_id: Mapped[uuid.UUID] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT"), nullable=False
+    )
+    # The requester's chat thread, which is paused until the request is decided.
+    thread_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), nullable=False)
+    action: Mapped[str] = mapped_column(Text, nullable=False)
+    # The ticket to change. Null for create_ticket: the new ticket is found by its
+    # creation_key, which is this request's id.
+    ticket_id: Mapped[int | None] = mapped_column(ForeignKey("crm_tickets.id"))
+    # The exact arguments the tool will be called with, and their SHA-256 (hex).
+    payload: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    payload_hash: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, nullable=False, server_default="pending")
+    approver_id: Mapped[uuid.UUID | None] = mapped_column(
+        ForeignKey("users.id", ondelete="RESTRICT")
+    )
+    created_at: Mapped[datetime] = _created_at()
+    decided_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # When the tool call finished, whether it succeeded (executed) or not (failed).
+    executed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    # Why the approved action could not be carried out.
+    failure_reason: Mapped[str | None] = mapped_column(Text)
