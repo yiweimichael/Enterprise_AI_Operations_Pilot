@@ -57,6 +57,8 @@ export type Citation = Schemas["Citation"];
 export type Claim = Schemas["Claim"];
 export type ChatResponse = Schemas["ChatResponse"];
 export type ResultTable = Schemas["ResultTable"];
+export type Approval = Schemas["Approval"];
+export type Ticket = Schemas["Ticket"];
 type LoginRequest = Schemas["LoginRequest"];
 type ChatRequest = Schemas["ChatRequest"];
 
@@ -80,3 +82,13 @@ export const sendChat = (message: string, threadId: string | null) =>
     method: "POST",
     body: JSON.stringify({ message, thread_id: threadId } satisfies ChatRequest),
   });
+
+// Approval requests the signed-in user may see, newest first.
+export const listApprovals = () => apiFetch<Approval[]>("/approvals");
+
+export const getApproval = (id: string) => apiFetch<Approval>(`/approvals/${id}`);
+
+// Returns the request as the server has it after the decision: for an approval,
+// already executed or failed.
+export const decideApproval = (id: string, decision: "approve" | "reject") =>
+  apiFetch<Approval>(`/approvals/${id}/${decision}`, { method: "POST" });

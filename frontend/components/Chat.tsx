@@ -2,18 +2,30 @@
 
 // Chat with cited answers. Each answer lists its claims with numbered citations;
 // clicking one opens the exact source passage the backend checked it against. An
-// answer from analytics data shows the query's rows as a table instead.
+// answer from analytics data shows the query's rows as a table instead, and a
+// request to change a ticket shows the approval request it is waiting on.
 
-import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+} from "react";
 
+import ApprovalPanel from "@/components/ApprovalPanel";
 import Markdown from "@/components/Markdown";
 import ResultTable from "@/components/ResultTable";
+import TrackedApproval from "@/components/TrackedApproval";
 import {
   ApiError,
   getMe,
+  listApprovals,
   logout,
   MAX_MESSAGE_LENGTH,
   sendChat,
+  type Approval,
   type ChatResponse,
   type Citation,
   type CurrentUser,
@@ -29,6 +41,7 @@ const EXAMPLE_QUESTIONS = [
   "What equipment does the company provide for remote work?",
   "What is the maximum renewal discount for an at-risk customer?",
   "How many tickets were opened last month, by priority?",
+  "Create a P2 ticket for ACC-1027: schedule a renewal call",
 ];
 
 // A full page load, not a client navigation: with Cache Components, Next.js keeps a
@@ -43,6 +56,9 @@ export default function Chat() {
   const [turns, setTurns] = useState<Turn[]>([]);
   const [draft, setDraft] = useState("");
   const [openCitation, setOpenCitation] = useState<Citation | null>(null);
+  const [approvalsOpen, setApprovalsOpen] = useState(false);
+  // Requests waiting for this user's decision, shown on the Approvals button.
+  const [toDecide, setToDecide] = useState(0);
   const nextId = useRef(0);
   // The user this conversation belongs to.
   const ownerId = useRef<string | null>(null);
@@ -52,6 +68,25 @@ export default function Chat() {
 
   const pending = turns.some((turn) => turn.status === "pending");
 
+  const countToDecide = useCallback((approvals: Approval[]) => {
+    setToDecide(approvals.filter((approval) => approval.can_decide).length);
+  }, []);
+
+  const refreshToDecide = useCallback(() => {
+    // The count is a hint; the panel shows the error if the list cannot be loaded.
+    listApprovals().then(countToDecide, () => undefined);
+  }, [countToDecide]);
+
+  function showCitation(citation: Citation) {
+    setApprovalsOpen(false);
+    setOpenCitation(citation);
+  }
+
+  function toggleApprovals() {
+    setOpenCitation(null);
+    setApprovalsOpen((open) => !open);
+  }
+
   useEffect(() => {
     getMe().then(
       (me) => {
@@ -60,10 +95,12 @@ export default function Chat() {
           setTurns([]);
           setDraft("");
           setOpenCitation(null);
+          setApprovalsOpen(false);
           threadId.current = null;
         }
         ownerId.current = me.id;
         setUser(me);
+        refreshToDecide();
       },
       (error) => {
         if (error instanceof ApiError && error.status === 401) {
@@ -71,7 +108,7 @@ export default function Chat() {
         }
       },
     );
-  }, []);
+  }, [refreshToDecide]);
 
   useEffect(() => {
     bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" });
@@ -143,6 +180,19 @@ export default function Chat() {
           <div className="user">
             <span>{user.display_name}</span>
             <span className={`role role-${user.role}`}>{user.role}</span>
+            <button
+              type="button"
+              className="link-button"
+              onClick={toggleApprovals}
+              aria-expanded={approvalsOpen}
+            >
+              Approvals
+              {toDecide > 0 && (
+                <span className="badge" aria-label={`${toDecide} waiting for your decision`}>
+                  {toDecide}
+                </span>
+              )}
+            </button>
             <button type="button" className="link-button" onClick={signOut}>
               Sign out
             </button>
@@ -150,15 +200,16 @@ export default function Chat() {
         )}
       </header>
 
-      <div className={openCitation ? "workspace with-panel" : "workspace"}>
+      <div className={openCitation || approvalsOpen ? "workspace with-panel" : "workspace"}>
         <section className="chat" aria-label="Chat">
           <div className="transcript" aria-live="polite">
             {turns.length === 0 && (
               <div className="empty">
-                <h2>Ask about company documents or support metrics</h2>
+                <h2>Ask about company documents or support metrics, or request a ticket</h2>
                 <p className="muted">
                   Answers use only the documents and data your role can read. A statement from a
-                  document links to its source, and figures come with the query behind them.
+                  document links to its source, and figures come with the query behind them. A
+                  ticket change is only made after a manager or admin other than you approves it.
                 </p>
                 <div className="examples">
                   {EXAMPLE_QUESTIONS.map((question) => (
@@ -189,8 +240,9 @@ export default function Chat() {
                 {turn.status === "answered" && (
                   <Answer
                     response={turn.response}
+                    viewer={user}
                     openChunkId={openCitation?.chunk_id}
-                    onOpen={setOpenCitation}
+                    onOpen={showCitation}
                   />
                 )}
               </div>
@@ -217,6 +269,13 @@ export default function Chat() {
         {openCitation && (
           <SourcePanel citation={openCitation} onClose={() => setOpenCitation(null)} />
         )}
+        {approvalsOpen && (
+          <ApprovalPanel
+            viewer={user}
+            onClose={() => setApprovalsOpen(false)}
+            onLoaded={countToDecide}
+          />
+        )}
       </div>
     </div>
   );
@@ -224,10 +283,12 @@ export default function Chat() {
 
 function Answer({
   response,
+  viewer,
   openChunkId,
   onOpen,
 }: {
   response: ChatResponse;
+  viewer: CurrentUser | null;
   openChunkId: string | undefined;
   onOpen: (citation: Citation) => void;
 }) {
@@ -276,6 +337,8 @@ function Answer({
       )}
 
       {response.table && <ResultTable table={response.table} />}
+
+      {response.approval && <TrackedApproval initial={response.approval} viewer={viewer} />}
 
       {!segments && response.claims.length > 0 && (
         <>

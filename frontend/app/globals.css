@@ -570,6 +570,164 @@ button:disabled {
   white-space: pre;
 }
 
+/* An approval request: the change that was asked for, and its decision. */
+.badge {
+  display: inline-block;
+  min-width: 18px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+}
+
+.approvals-panel h3 {
+  margin: 18px 0 8px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.approval {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  white-space: normal;
+}
+
+.approval-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.approval p {
+  margin: 8px 0 0;
+}
+
+.status {
+  padding: 1px 8px;
+  border-radius: 999px;
+  background: var(--background);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.status-pending,
+.status-approved {
+  background: var(--warn-soft);
+}
+
+.status-executed {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.status-rejected,
+.status-failed {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.fields {
+  margin: 10px 0 0;
+}
+
+.fields > div {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 8px;
+  padding: 4px 0;
+  border-top: 1px solid var(--border);
+}
+
+.fields dt,
+.diff th {
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+}
+
+.fields dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.diff {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+}
+
+.diff th,
+.diff td {
+  padding: 5px 8px 5px 0;
+  border-top: 1px solid var(--border);
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+.diff .before {
+  color: var(--muted);
+  text-decoration: line-through;
+}
+
+.diff .after {
+  font-weight: 600;
+}
+
+.approval-note {
+  padding: 8px 10px;
+  border-radius: 6px;
+  font-size: 14px;
+}
+
+.approval-note.warning {
+  background: var(--warn-soft);
+}
+
+.approval-note.failure {
+  background: var(--error-soft);
+  color: var(--error);
+}
+
+.approval-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.approval-actions button {
+  padding: 6px 14px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--foreground);
+  font-weight: 600;
+}
+
+.approval-actions button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+.approval-actions button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
 /* On narrow screens the passage covers the chat instead of sitting beside it. */
 @media (max-width: 760px) {
   .workspace.with-panel {

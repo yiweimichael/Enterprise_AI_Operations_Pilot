@@ -1,6 +1,6 @@
 import Chat from "@/components/Chat";
 
-// The approvals panel joins this page in Phase 8.
+// The chat, with the source and approvals panels that open beside it.
 export default function Home() {
   return <Chat />;
 }
