@@ -52,6 +52,8 @@ class Settings(BaseSettings):
     # role the password in its URL.
     analytics_reader_url: SecretStr | None = None
     analytics_account_reader_url: SecretStr | None = None
+    # Likewise for the role the MCP CRM tool writes tickets as.
+    crm_writer_url: SecretStr | None = None
 
 
 @lru_cache

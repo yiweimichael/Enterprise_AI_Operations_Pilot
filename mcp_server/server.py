@@ -2,9 +2,10 @@
 
 HTTP (not stdio) because the server runs as its own container next to the backend.
 
-Only the backend may call it. Its tools take the signed-in user's role as an
-argument and trust it, so every request to the MCP endpoint must carry the shared
-secret MCP_AUTH_TOKEN as a bearer token. /healthz needs no token.
+Only the backend may call it. The analytics tools take the signed-in user's role
+as an argument and trust it, so every request to the MCP endpoint must carry the
+shared secret MCP_AUTH_TOKEN as a bearer token. /healthz needs no token. The CRM
+tools trust no argument: they check the approval request in the database themselves.
 """
 
 import hmac
@@ -16,6 +17,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 import analytics_tool
+import crm_tool
 from config import get_settings
 
 
@@ -40,6 +42,8 @@ mcp = MCPServer(
 )
 mcp.add_tool(analytics_tool.analytics_schema)
 mcp.add_tool(analytics_tool.analytics_query)
+mcp.add_tool(crm_tool.crm_create_ticket)
+mcp.add_tool(crm_tool.crm_update_ticket)
 
 
 @mcp.custom_route("/healthz", methods=["GET"])

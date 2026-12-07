@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     # Rows returned per query; further rows are dropped and the result is marked truncated.
     analytics_max_rows: int = Field(default=200, ge=1, le=5000)
 
+    # Connection URL for the role that writes tickets (see crm_tool.py). It must sign
+    # in as crm_writer.
+    crm_writer_url: SecretStr | None = None
+    crm_statement_timeout_ms: int = Field(default=5000, ge=1)
+
 
 @lru_cache
 def get_settings() -> Settings:

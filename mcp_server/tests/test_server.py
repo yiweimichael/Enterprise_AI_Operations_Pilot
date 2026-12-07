@@ -56,14 +56,20 @@ def test_the_mcp_endpoint_accepts_the_shared_secret(http):
     assert "analytics_query" in response.text
 
 
-def test_the_analytics_tools_are_registered_with_typed_arguments():
+def test_the_tools_are_registered_with_typed_arguments():
     async def list_tools():
         async with Client(mcp) as client:
             return (await client.list_tools()).tools
 
     tools = {tool.name: tool for tool in anyio.run(list_tools)}
 
-    assert set(tools) == {"analytics_schema", "analytics_query"}
+    assert set(tools) == {
+        "analytics_schema",
+        "analytics_query",
+        "crm_create_ticket",
+        "crm_update_ticket",
+    }
+    assert tools["crm_create_ticket"].input_schema["required"] == ["approval_id", "payload"]
     query = tools["analytics_query"]
     assert query.input_schema["required"] == ["sql", "role"]
     # Only the three app roles are accepted, so a caller cannot name a database role.

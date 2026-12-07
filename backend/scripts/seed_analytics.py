@@ -58,6 +58,8 @@ TABLES: dict[str, tuple[str, ...]] = {
 ROLE_URL_SETTINGS = {
     "analytics_reader": "analytics_reader_url",
     "analytics_account_reader": "analytics_account_reader_url",
+    # The role the MCP CRM tool writes tickets as (migration 0005).
+    "crm_writer": "crm_writer_url",
 }
 
 
@@ -94,7 +96,7 @@ def _read_csv(path: Path, columns: tuple[str, ...]) -> bytes:
 
 
 def enable_role_logins(connection: Connection, settings: Settings) -> list[str]:
-    """Let each analytics role sign in with the password in its configured URL.
+    """Let each MCP server role sign in with the password in its configured URL.
 
     Returns the roles that were given a password. A role whose URL is not set is
     left as it is. Raises ValueError if a URL names a different user: the MCP server

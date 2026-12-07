@@ -34,8 +34,11 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/pyproject.toml
-      - run: pip install -e ".[dev]"
+          cache-dependency-path: |
+            backend/pyproject.toml
+            mcp_server/pyproject.toml
+      # The MCP server too: the approval tests run its CRM tool's code in-process.
+      - run: pip install -e ".[dev]" -e ../mcp_server
       - run: ruff check .
       - run: ruff format --check .
       - run: alembic upgrade head
@@ -53,8 +56,7 @@ jobs:
     defaults:
       run:
         working-directory: mcp_server
-    # The analytics tool is tested against a real database, signed in as its
-    # read-only roles.
+    # The tools are tested against a real database, signed in as their own roles.
     services:
       postgres:
         image: pgvector/pgvector:pg17
@@ -75,6 +77,7 @@ jobs:
       MCP_AUTH_TOKEN: ci-only-token-not-used-anywhere-else
       ANALYTICS_READER_URL: postgresql://analytics_reader:ci-reader@localhost:5432/copilot
       ANALYTICS_ACCOUNT_READER_URL: postgresql://analytics_account_reader:ci-account-reader@localhost:5432/copilot
+      CRM_WRITER_URL: postgresql://crm_writer:ci-crm-writer@localhost:5432/copilot
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
@@ -89,7 +92,7 @@ jobs:
       - run: pip install -e ".[dev]" -e ../backend
       - run: ruff check .
       - run: ruff format --check .
-      - name: Create the analytics schema, data and roles
+      - name: Create the schema, the analytics data and the tools' roles
         working-directory: backend
         run: |
           alembic upgrade head
