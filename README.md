@@ -16,7 +16,7 @@ A secure, permission-aware AI operations pilot for enterprise knowledge search, 
 - [x] **Phase 5: Minimal frontend.** Sign-in, a chat with cited answers, and a source panel that opens the exact passage. Tagged `v0.1`; see the [demo recording](docs/media/v0.1-demo.webm)
 - [x] **Phase 6: LangGraph orchestration.** The chat runs as a LangGraph graph: a router node, then one workflow. The graph was built before any tools, so later workflows plug in without changes to it. Each conversation's state is checkpointed in Postgres under its `thread_id`
 - [x] **Phase 7: Analytics through MCP.** Metric questions are answered with one read-only SQL query, written by the model and run by an MCP tool. The SQL is checked with sqlglot and runs as a read-only database role chosen from the user's session. The chat shows the rows as a table with the SQL behind them, and every tool call is written to the audit log. See [Analytics Data](#analytics-data), [Analytics Tool](#analytics-tool) and [Analytics Route](#analytics-route)
-- [ ] Phase 8: CRM tickets with human approval
+- [x] **Phase 8: CRM tickets with human approval.** A request to create or update a ticket is drafted by the model, validated, and stored as an approval request with its exact payload and hash. The chat thread pauses until a manager or admin other than the requester decides. An approved request is carried out once, through an MCP CRM tool that checks the approval for itself, and every step is written to the audit log. See [CRM Approval](#crm-approval)
 - [ ] Phase 9: Stakeholder reports
 - [ ] Phase 10: MVP wrap-up
 
@@ -61,6 +61,8 @@ Knowledge retrieval uses authorized documents, and analytics queries use approve
 | `audit_logs` | Append-only record of requests, tool calls, decisions, and outcomes |
 | `checkpoints`, `checkpoint_blobs`, `checkpoint_writes`, `checkpoint_migrations` | LangGraph's saved state for each conversation thread (see [Orchestration](#orchestration)) |
 | `analytics.accounts`, `analytics.tickets`, `analytics.account_usage_monthly`, `analytics.data_window` | Sample business data, in its own schema. Read only through views (see [Analytics Data](#analytics-data)) |
+| `crm_tickets` | The simulated CRM: tickets created and updated through approved requests. Shown as `CRM-<id>` |
+| `approval_requests` | One row per requested ticket change: the payload, its hash, the status, the requester, the approver, and when each step happened (see [CRM Approval](#crm-approval)) |
 
 Some safety rules are enforced by the database itself, so a bug in application code cannot break them:
 
@@ -69,6 +71,9 @@ Some safety rules are enforced by the database itself, so a bug in application c
 - Audit logs reject `UPDATE`, `DELETE`, and `TRUNCATE`.
 - Only the three defined roles are accepted.
 - The analytics roles can read their approved views and nothing else, and cannot write anything.
+- An approval request starts as `pending`, and its payload, hash, requester and action can never change. Its status only moves forward, a decision cannot be changed, and requests cannot be deleted.
+- The approver must be a manager or admin and cannot be the requester.
+- The CRM role can read and write tickets, and can read only the id, status, action and hash of an approval request.
 
 ## Authentication
 
@@ -185,24 +190,30 @@ flowchart LR
         Views[load_views] --> Write[write_sql] --> Run[run_sql] --> Sum[summarise]
         Run -->|refused| Write
     end
+    Router -->|crm| C
+    subgraph C [crm workflow]
+        Draft[draft_ticket_action] --> Request["request_approval: pauses"] --> Execute[execute_approved_action]
+    end
     K --> E([end])
     A --> E
+    C --> E
 ```
 
-- **Router.** Picks the workflow for the message: knowledge or analytics. The model chooses using each workflow's description. Its structured output accepts only registered names, so it cannot route anywhere else.
+- **Router.** Picks the workflow for the message: knowledge, analytics or CRM. The model chooses using each workflow's description. Its structured output accepts only registered names, so it cannot route anywhere else.
 - **Knowledge workflow.** Its `retrieve` and `answer` nodes are the steps described in [Cited Answers](#cited-answers), unchanged.
 - **Analytics workflow.** See [Analytics Route](#analytics-route).
+- **CRM workflow.** See [CRM Approval](#crm-approval).
 
 ### Adding a workflow
 
-Because the graph exists before any tools, a later workflow (analytics, CRM, reports) needs only its own module and one line in [`registry.py`](backend/app/workflows/registry.py). The graph, router, and checkpointer stay as they are. Analytics was added this way; because it needed a new client (the MCP analytics tool), it also added that client to the run context the endpoint builds. A workflow ([`base.py`](backend/app/workflows/base.py)) has:
+Because the graph exists before any tools, a later workflow (analytics, CRM, reports) needs only its own module and one line in [`registry.py`](backend/app/workflows/registry.py). The graph, router, and checkpointer stay as they are. Analytics was added this way; because it needed a new client (the MCP analytics tool), it also added that client to the run context the endpoint builds. CRM was added the same way, with its own client. It is the first workflow that pauses, so the chat endpoint also learned to reply from a paused thread. A workflow ([`base.py`](backend/app/workflows/base.py)) has:
 
 - a name and a description, which the router shows to the model;
 - its own LangGraph subgraph, which reads `question` and must set `reply`. Everything else it needs, like the knowledge workflow's retrieved passages, stays in its own state. That state is checkpointed separately and starts empty on every run, so workflows can't read or overwrite each other's data;
 - the Pydantic classes its state holds, so checkpoints can rebuild them.
 
 The graph checks this contract when it is built. A workflow without `question` and `reply`, or with a duplicate name, stops the backend at startup rather than failing on a user's message.
-- **Threads.** The first response returns a `thread_id`, and the frontend sends it with each later message in the same conversation. After every node, the graph's state for that thread is saved to Postgres, so a conversation outlasts a page refresh or a backend restart. Phase 8 relies on this to pause a CRM action until it is approved.
+- **Threads.** The first response returns a `thread_id`, and the frontend sends it with each later message in the same conversation. After every node, the graph's state for that thread is saved to Postgres, so a conversation outlasts a page refresh or a backend restart. The CRM workflow relies on this: a thread paused for approval is resumed from its checkpoint, also after a restart.
 
 Some safety rules hold no matter what a request contains:
 
@@ -265,7 +276,7 @@ The permission tests were confirmed to fail when a grant is loosened.
 
 ## Analytics Tool
 
-The MCP server ([`mcp_server/`](mcp_server/)) offers two tools, and the backend calls them through [`mcp_client.py`](backend/app/integrations/mcp_client.py). The chat's [analytics route](#analytics-route) is their only caller.
+The MCP server ([`mcp_server/`](mcp_server/)) offers two analytics tools (and two [CRM tools](#the-crm-tool)), and the backend calls them through [`mcp_client.py`](backend/app/integrations/mcp_client.py). The chat's [analytics route](#analytics-route) is the analytics tools' only caller.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -343,7 +354,117 @@ The tests script the model and the analytics service, and check the reply's rows
 - **An analytics answer takes about 10 seconds.** It makes three model calls (route, SQL, summary) one after another, and nothing is streamed.
 - **The summary can misread the rows.** Nothing compares its figures with the result.
 - **Audit rows have no trace id yet.** `trace_id` stays empty until tracing is added; the thread id is in `details`.
-- **The audit row is written after the call.** That suits a read-only query. A tool that changes something (Phase 8) needs a row before it acts as well.
+- **The audit row is written after the call.** That suits a read-only query. The CRM tools change data, so the approval that releases a write is committed to the audit log before the tool is called (see [CRM Approval](#crm-approval)).
+
+## CRM Approval
+
+A message such as "Create a P2 ticket for ACC-1027: schedule a renewal call" never writes a ticket directly. The router sends it to the CRM workflow ([`crm.py`](backend/app/workflows/crm.py)), which drafts the change and then waits for a second person:
+
+```mermaid
+sequenceDiagram
+    actor R as Requester
+    participant B as Backend (CRM workflow)
+    actor A as Approver
+    participant T as MCP CRM tool
+    R->>B: "Create a P2 ticket for ACC-1027..."
+    B->>B: draft, validate, store payload + hash
+    B-->>R: request pending, thread paused
+    A->>B: approve the request
+    B->>B: check approver, re-check hash, resume thread
+    B->>T: approval id + payload
+    T->>T: check approval and hash, write once
+    T-->>B: ticket
+    B-->>A: request executed
+    B-->>R: card shows the ticket
+```
+
+1. **`draft_ticket_action`** has the model turn the message into one proposed change: a new ticket, or an update to an existing one. The draft is then validated with Pydantic and against the data. The account must exist, the ticket must exist, and an update must change something. An update records the ticket version it was drafted against. A draft that fails gets a reply saying what is missing, and no request is made.
+2. **`request_approval`** stores the request with its payload and the payload's SHA-256 hash, then pauses the graph with LangGraph's `interrupt()`. The chat replies that the request is waiting and nothing has changed.
+3. **`execute_approved_action`** runs when the thread is resumed after a decision. It reads the decision from the database, not from the value the thread was resumed with, and carries out an approved request through the CRM tool.
+
+**Who approves.** A manager or admin who is not the requester. This holds for managers and admins too: an admin's own request needs another manager or admin. The rule is checked in the API and again by the database. A manager or admin sees every request; anyone else sees only their own, and gets a 404 for another person's.
+
+**The model only drafts.** It does not choose the approver or see the decision. The payload is frozen when the request is stored, so nothing written afterwards can change what is executed. A different change needs a new request.
+
+**Carried out at most once.** Three checks sit between an approval and the write ([`services/approvals.py`](backend/app/services/approvals.py)):
+
+- **Hash re-check.** The stored payload is hashed again and compared with the hash that was approved. If they differ, the request is marked `failed` and the tool is not called.
+- **Idempotency key.** The request's id is sent to the tool as the key. A ticket records the request that created it in a unique column, so a repeated call returns the same ticket and writes nothing.
+- **Conditional status update.** The outcome is recorded with `WHERE status = 'approved'`, so two executions cannot both record a result.
+
+An update also carries the ticket version it was drafted against. If the ticket has changed since, the tool refuses the update and the request is marked `failed`; the approval panel warns about this before the decision.
+
+| Status | Meaning |
+|---|---|
+| `pending` | Waiting for a decision |
+| `approved` | Approved, not carried out yet. Seen only while the write is in progress, or when the CRM tool could not be reached; approving again retries |
+| `executed` | The ticket was created or updated |
+| `failed` | Approved, but refused at execution: the payload did not match its hash, or the ticket had changed |
+| `rejected` | The approver said no. Nothing was changed |
+| `cancelled` | The requester sent another message in the same thread before a decision |
+
+### The CRM tool
+
+The MCP server's two write tools ([`crm_tool.py`](mcp_server/crm_tool.py)) take an approval id and a payload:
+
+| Tool | Does |
+|---|---|
+| `crm_create_ticket` | Creates the ticket the approved payload describes |
+| `crm_update_ticket` | Changes the fields the approved payload names, if the ticket is still at the expected version |
+
+The tool does not trust the backend to have checked the approval. Before it writes, it reads the request itself and refuses unless the request is `approved`, is for the same action, and has the same hash as the payload it was sent. It connects as the database role `crm_writer`, which can read and write tickets and can read four columns of `approval_requests`, and nothing else. Like the analytics tools, it needs the `MCP_AUTH_TOKEN` bearer token.
+
+### Approvals API
+
+| Endpoint | Does |
+|---|---|
+| `GET /api/approvals` | Lists the requests the user may see, newest first. Optional `status` filter |
+| `GET /api/approvals/{id}` | One request, with the ticket it concerns and whether the user may decide it |
+| `POST /api/approvals/{id}/approve` | Approves and carries out the request. Returns it as `executed` or `failed` |
+| `POST /api/approvals/{id}/reject` | Rejects the request |
+
+A decision returns 403 for someone who may not decide, 409 for a request that is already decided, and 503 when the request was approved but the CRM tool could not be reached. Approving resumes the requester's paused thread from the thread id stored on the request, so the approver never loads the requester's conversation.
+
+### Audit events
+
+Every step writes a row to `audit_logs`, in the same transaction as the step:
+
+| Event | Actor | Written when |
+|---|---|---|
+| `approval_requested` | requester | A request is stored. Includes the payload and its hash |
+| `approval_cancelled` | requester | A new message in the thread replaces a pending request |
+| `approval_approved`, `approval_rejected` | approver | A decision is recorded |
+| `approval_decision_refused` | the person who tried | Someone who may not decide a request tries to |
+| `tool_call` | approver | The CRM tool is called. Has the tool, its arguments, the outcome, and the ticket id and version |
+| `approval_executed`, `approval_failed` | approver | The outcome is recorded, with the ticket id or the reason |
+
+An approved change therefore reads `approval_requested`, `approval_approved`, `tool_call`, `approval_executed`. The approval is committed before the tool is called, so the log shows who released a write even if the backend stops during it.
+
+### Tests
+
+The tests script the model and run the real tool code against the database. They check that:
+
+- no one can approve or reject their own request, and an analyst cannot decide any request;
+- a payload changed after approval is not executed, and the tool refuses it on its own;
+- approving twice creates one ticket, and a call whose reply was lost is retried without a second ticket;
+- a request that is not approved cannot be executed, through the service or the tool;
+- a pending approval resumes after a restart: the request is paused with one Postgres checkpointer and graph, then approved through a new connection pool and a new graph;
+- an update for an older ticket version is refused, and a new message cancels the request that was waiting;
+- each step writes its audit event, including a refused attempt, a failure, and a retry;
+- the database refuses self-approval, a changed payload, a backward status change and a deleted request when written to directly;
+- `crm_writer` can do nothing but read and write tickets.
+
+The whole flow was also run by hand in a browser with the real model and MCP server, as an analyst and a manager.
+
+### Known limitations
+
+- **Tickets are only written.** There is no ticket page or lookup, and asking the chat about a ticket is not supported. The analytics questions read the sample dataset in `analytics.tickets`, not `crm_tickets`.
+- **No stored "before" values.** The before column of an update is read from the live ticket. Once the update has run, the card shows only the new values.
+- **One waiting request per thread.** Any new message in a thread cancels the request that was waiting there.
+- **No notifications.** An approver sees a new request when they open or refresh the approvals panel.
+- **Requests do not expire, and a failed request is final.** A refused update has to be asked for again.
+- **The account id is checked when drafting only.** `crm_tickets.account_id` is not a foreign key to the analytics data.
+- **The tool call's audit row is written after the call.** If the backend stops between the write and that row, the request stays `approved`; approving again returns the same ticket and records it.
 
 ## Frontend
 
@@ -351,6 +472,7 @@ The Next.js app has two pages:
 
 - **`/login`.** Email and password sign-in through `POST /api/auth/login`. The backend sets the httpOnly session cookie, so frontend code never sees the token. A visitor who is already signed in goes straight to the chat.
 - **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`, with the conversation's `thread_id` after the first answer. An analytics answer is followed by its rows as a table and a collapsible SQL block (see [Analytics Route](#analytics-route)). A document answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
+- **Approvals panel.** Opens beside the chat from the "Approvals" button, which shows how many requests are waiting for the signed-in user's decision. Each request is a card with the frozen payload and a short fingerprint of its hash; an update is shown as a table of the changed fields, before and after. Approve and Reject appear only for someone who may decide. The same card appears in the chat under the message that made the request, and reloads from the server every 5 seconds while the request is open, so the requester sees the outcome without refreshing. The status always comes from the server. While a decision is being sent the buttons are disabled and further clicks are ignored, so a double click sends one request; the backend would also refuse a second one. Every value is rendered as text.
 
 `proxy.ts` sends visitors without a session cookie from `/` to `/login`. It does not verify the cookie, because only the backend has the signing key. An expired session is caught when `/api/auth/me` or `/api/chat` returns 401, and the user is sent back to `/login`.
 
@@ -389,7 +511,7 @@ Both files are committed. CI regenerates them and fails if either differs, so a 
 
 ```bash
 # 1. Configuration: set JWT_SECRET and MCP_AUTH_TOKEN, plus EMBEDDING_API_KEY (OpenAI) and ANTHROPIC_API_KEY
-#    for search and answers. Change the two analytics passwords if the database is not local-only.
+#    for search and answers. Change the analytics and CRM role passwords if the database is not local-only.
 cp .env.example .env
 
 # 2. Database
@@ -410,6 +532,8 @@ python -m scripts.ingest
 
 Then start the backend and frontend (see below), open http://localhost:3000, and sign in as `analyst@example.com` with password `demo-password`. To see the permission rules at work, ask "What is the maximum renewal discount for an at-risk customer?" as the analyst, which returns "insufficient evidence", then sign out and ask again as `manager@example.com`, which returns a cited answer. The [demo recording](docs/media/v0.1-demo.webm) shows this flow.
 
+To try an approval, start the MCP server as well. As the analyst, ask "Create a P2 ticket for ACC-1027: schedule a renewal call". In a private window, sign in as `manager@example.com`, open "Approvals" and approve it. The analyst's card changes to the new ticket number within a few seconds.
+
 ### Running the services
 
 | Service | Command (from its folder) | URL |
@@ -424,10 +548,10 @@ The frontend proxies `/api/*` to the backend, so the browser talks to a single o
 
 | Command | What it does |
 |---|---|
-| `python -m scripts.seed` | Adds or updates the demo users and documents, reloads the analytics dataset, and sets the analytics roles' passwords from `.env`. Keeps any other data. Safe to run repeatedly. |
+| `python -m scripts.seed` | Adds or updates the demo users and documents, reloads the analytics dataset, and sets the analytics and CRM roles' passwords from `.env`. Keeps any other data. Safe to run repeatedly. |
 | `python -m scripts.reset_db` | Deletes all data, reruns every migration, and seeds. Refuses to run unless `DATABASE_URL` points at `localhost`. Run `scripts.ingest` afterward to restore the chunks. |
 | `python -m scripts.ingest` | Seeds, then chunks and embeds every document. Only new or changed chunks are embedded. Safe to run repeatedly. |
-| `python -m scripts.seed_analytics` | Replaces the analytics tables with the files in `data/analytics/`, and sets the analytics roles' passwords from `.env`. Always loads the same rows. |
+| `python -m scripts.seed_analytics` | Replaces the analytics tables with the files in `data/analytics/`, and sets the analytics and CRM roles' passwords from `.env`. Always loads the same rows. |
 | `python -m scripts.generate_analytics` | Rewrites the files in `data/analytics/`. Needed only to change the dataset. Needs no database. |
 | `alembic upgrade head` | Applies new migrations. |
 | `python -m scripts.export_openapi` | Writes the API schema to `frontend/openapi.json`. Run `npm run gen:api` in `frontend/` afterward. Needs no database. |
