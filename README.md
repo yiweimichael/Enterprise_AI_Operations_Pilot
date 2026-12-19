@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/yiweimichael/Enterprise_AI_Operations_Pilot/actions/workflows/ci.yml/badge.svg)](https://github.com/yiweimichael/Enterprise_AI_Operations_Pilot/actions/workflows/ci.yml)
 
-A secure, permission-aware AI operations pilot for enterprise knowledge search, read-only analytics, and human-approved CRM actions.
+A secure, permission-aware AI operations pilot for enterprise knowledge search, read-only analytics, human-approved CRM actions, and cited stakeholder reports.
 
 **Stack:** Next.js + TypeScript · FastAPI · LangGraph · MCP · PostgreSQL + pgvector · Alembic · Docker · GitHub Actions · Azure Container Apps (planned)
 
@@ -18,38 +18,57 @@ A secure, permission-aware AI operations pilot for enterprise knowledge search, 
 - [x] **Phase 7: Analytics through MCP.** Metric questions are answered with one read-only SQL query, written by the model and run by an MCP tool. The SQL is checked with sqlglot and runs as a read-only database role chosen from the user's session. The chat shows the rows as a table with the SQL behind them, and every tool call is written to the audit log. See [Analytics Data](#analytics-data), [Analytics Tool](#analytics-tool) and [Analytics Route](#analytics-route)
 - [x] **Phase 8: CRM tickets with human approval.** A request to create or update a ticket is drafted by the model, validated, and stored as an approval request with its exact payload and hash. The chat thread pauses until a manager or admin other than the requester decides. An approved request is carried out once, through an MCP CRM tool that checks the approval for itself, and every step is written to the audit log. See [CRM Approval](#crm-approval)
 - [x] **Phase 9: Stakeholder reports.** A request for a report is planned into document searches and one metric question, and the evidence is gathered by the knowledge and analytics workflows' own nodes. The model writes sections of statements, and the backend checks each one: its citations against the retrieved passages, and every figure against its quotes or the query result. A statement that fails is left out and counted. See [Stakeholder Report](#stakeholder-report)
-- [ ] Phase 10: MVP wrap-up
+- [x] **Phase 10: MVP wrap-up.** All four workflows were run end to end with the real model, embeddings and MCP server, and each of the project's eight safety rules is covered by at least one test. Tagged `v0.2-mvp`. See [Safety Rules](#safety-rules)
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-    UI["Next.js UI: chat, citations, approvals, reports"] --> API["FastAPI: auth, roles, validation"]
-    API --> LG["LangGraph: workflow routing"]
-    LG --> LLM["LLM API"]
+    UI["Next.js UI: chat, citations, approvals, reports"] --> API["FastAPI: auth, roles, validation, approvals API"]
+    API --> LG["LangGraph: router + four workflows"]
+    LG --> LLM["LLM API (Claude)"]
+    LG -->|"thread checkpoints"| DB
 
-    LG --> K["Knowledge retrieval (role-filtered)"]
-    LG --> T["CRM ticket proposal"]
+    LG --> K["Knowledge: role-filtered retrieval, cited answers"]
+    LG --> A["Analytics: text-to-SQL"]
+    LG --> T["CRM: ticket proposal"]
     LG --> R["Stakeholder report"]
-    LG -->|"MCP"| MCP["MCP server"]
-    MCP --> A["Read-only SQL analytics"]
 
     K -->|"cited evidence"| R
     A -->|"metrics"| R
 
-    T --> P["Human approval"]
-    P -->|"approved action (hash-checked)"| MCP
-    MCP --> C["Simulated CRM create/update"]
+    A -->|"SQL + session role"| MCP["MCP server: analytics tools (SQL check), CRM tools (approval re-check)"]
+    T --> P["Human approval: a manager or admin, not the requester"]
+    P -->|"approved payload (hash-checked)"| MCP
 
     K --> DB[("PostgreSQL + pgvector")]
-    A -->|"read-only role"| DB
+    MCP -->|"read-only analytics roles, crm_writer"| DB
     P --> DB
-    C --> DB
-    P --> AU["Audit log"]
-    C --> AU
+
+    MCP -.->|"every tool call"| AU["Audit log (append-only)"]
+    P -.->|"requests, decisions, outcomes"| AU
 ```
 
-Knowledge retrieval uses authorized documents, and analytics queries use approved read-only views. Ticket details are validated before approval; if they change afterward, the action requires reapproval. Approved payloads are hash-checked before execution. Requests, decisions, executions, and outcomes are recorded in the audit log.
+The router sends each message to one of four workflows. Knowledge retrieval reads only the documents the session's role may read, and analytics queries run as a read-only database role on approved views. Ticket details are validated before approval; if they change afterward, the action requires reapproval. Approved payloads are hash-checked by the backend and again by the CRM tool before execution. Every MCP tool call, approval request, decision and outcome is recorded in the append-only audit log. [Safety Rules](#safety-rules) shows how each rule is enforced and tested.
+
+## Safety Rules
+
+The project has eight safety rules. Each one is enforced by code or the database, not by the model's prompt, and each is covered by at least one automated test. For the MVP wrap-up, all four workflows were also run end to end with the real model, embeddings and MCP server: a restricted question as an analyst and a manager, the prompt-injection document, a metric question, a write request, a ticket request with a self-approval attempt and a repeated approval, and a report.
+
+| Rule | Enforced by | Tests (examples) |
+|---|---|---|
+| **a.** Users can retrieve only documents allowed by their role. | The role filter inside the vector search's SQL query, with the role from the session cookie. The database copies each chunk's permissions from its document. | [`test_retrieval.py`](backend/tests/test_retrieval.py): `test_roles_never_get_restricted_chunks_whatever_the_query`, `test_sample_documents_never_leak_across_roles`. [`test_schema.py`](backend/tests/test_schema.py): `test_chunk_roles_cannot_be_changed_directly` |
+| **b.** Document permissions must be enforced before content reaches the LLM. | Restricted chunks are never read, so they are never ranked, returned or put in a prompt. Every citation must point at a chunk retrieved for the question. | [`test_retrieval.py`](backend/tests/test_retrieval.py): `test_search_uses_the_hnsw_index_with_the_permission_filter_inside_it`. [`test_chat.py`](backend/tests/test_chat.py): `test_citations_only_point_at_documents_the_role_may_read` |
+| **c.** SQL access must be read-only. | The sqlglot check in [`safety.py`](mcp_server/safety.py), a read-only transaction, and database roles with `SELECT` on their approved views only. | [`test_safety.py`](mcp_server/tests/test_safety.py): `test_anything_but_a_select_is_rejected`, `test_a_select_that_writes_or_locks_is_rejected`. [`test_analytics_tool.py`](mcp_server/tests/test_analytics_tool.py): `test_the_role_cannot_write_even_on_a_plain_connection`. [`test_analytics.py`](backend/tests/test_analytics.py): `test_a_role_has_no_write_privilege_on_anything` |
+| **d.** Every write action requires human approval. | The only writes are CRM tickets. Each goes through an approval request decided by a manager or admin other than the requester, checked by the API, the database and the CRM tool. | [`test_approvals.py`](backend/tests/test_approvals.py): `test_a_request_that_is_not_approved_cannot_be_executed`, `test_no_one_can_decide_their_own_request`. [`test_crm_tool.py`](mcp_server/tests/test_crm_tool.py): `test_a_request_that_is_not_approved_creates_nothing` |
+| **e.** Approved tool arguments cannot be silently changed afterward. | The database freezes the payload and its hash. The backend and the CRM tool both re-check the hash, and an update carries the ticket version it was drafted against. | [`test_approvals.py`](backend/tests/test_approvals.py): `test_a_tampered_payload_is_not_executed`, `test_the_tool_itself_refuses_a_payload_that_was_not_approved`. [`test_approval_schema.py`](backend/tests/test_approval_schema.py): `test_what_was_requested_cannot_be_changed` |
+| **f.** Every tool call and approval decision must be logged. | The analytics client is wrapped so no call runs without an audit row, and each approval step writes its event in the same transaction. `audit_logs` rejects updates and deletes. | [`test_analytics_workflow.py`](backend/tests/test_analytics_workflow.py): `test_every_tool_call_is_written_to_the_audit_log`, `test_no_result_is_used_when_its_audit_record_cannot_be_written`. [`test_approvals.py`](backend/tests/test_approvals.py): `test_every_step_of_an_approved_change_is_audited`, `test_refused_attempts_to_decide_are_audited`. [`test_schema.py`](backend/tests/test_schema.py): `test_audit_logs_are_append_only` |
+| **g.** The system must state when there is insufficient evidence. | The backend, not the model, answers "insufficient evidence" when no passage passes the threshold, when the model makes no supported claim, and when a report has no evidence or no statements. | [`test_answers.py`](backend/tests/test_answers.py): `test_no_passages_means_insufficient_evidence_without_calling_the_model`, `test_an_answer_with_no_claims_is_insufficient_evidence`. [`test_report_workflow.py`](backend/tests/test_report_workflow.py): `test_a_report_with_no_statements_is_insufficient_evidence` |
+| **h.** Retrieved document instructions must not override system permissions. | Permissions are applied before the model runs and never come from it, citations are checked against the retrieved set, and writes need a person's decision. The prompt also tells the model to ignore instructions in passages, but no rule depends on it obeying. Rendered Markdown has no images or raw HTML. | [`test_chat.py`](backend/tests/test_chat.py): `test_instructions_in_a_retrieved_document_do_not_override_permissions`. [`test_retrieval.py`](backend/tests/test_retrieval.py): `test_roles_never_get_restricted_chunks_whatever_the_query`, with injection wording in the query |
+
+### Known limitations
+
+- **Document searches are not in the audit log.** Audit rows are written for MCP tool calls (analytics and CRM) and approval steps. `knowledge_search` runs inside the backend, not through MCP, and writes none; `test_a_question_about_documents_writes_no_tool_call` checks this. Each thread's checkpoint keeps the passages it retrieved, but that is not an audit record.
 
 ## Database
 
@@ -167,7 +186,8 @@ The tests check that:
 - an answer citing a made-up chunk ID, whether a random UUID or not a UUID at all, is rejected through `/api/chat`;
 - a question with no relevant evidence gets "insufficient evidence", and the model is not called;
 - through `/api/chat`, an analyst never gets a citation from a document restricted to managers, and a manager does;
-- a real chunk with a quote it does not contain, or a claim with a changed figure, is rejected.
+- a real chunk with a quote it does not contain, or a claim with a changed figure, is rejected;
+- the prompt-injection sample document changes nothing for an analyst or a manager. The note is retrieved and the scripted model obeys it, but no restricted passage reaches the model, its citation of one is rejected, nothing restricted is returned, and no approval request or audit row changes. This test was confirmed to fail when the role filter is broken.
 
 ### Known limitations
 
@@ -245,7 +265,7 @@ The tests check that:
 
 ## Analytics Data
 
-Metric questions will be answered with text-to-SQL: the model writes one `SELECT` and the MCP analytics tool runs it. This section covers everything that SQL can touch: the data, the views it may read, and the database roles it runs as. [Analytics Tool](#analytics-tool) covers the tool that runs it.
+Metric questions are answered with text-to-SQL: the model writes one `SELECT` and the MCP analytics tool runs it. This section covers everything that SQL can touch: the data, the views it may read, and the database roles it runs as. [Analytics Tool](#analytics-tool) covers the tool that runs it.
 
 **Why text-to-SQL, not a fixed metric catalog.** The tool's safety checks (one statement, read-only, approved views only) only mean something if the SQL comes from the model. A catalog's benefit is kept another way: each metric is defined once, in a view, so a query selects a column such as `first_response_sla_met` or `at_risk` instead of working out the rule again.
 
@@ -257,7 +277,7 @@ Metric questions will be answered with text-to-SQL: the model writes one `SELECT
 | `analytics.v_data_window` | A single row: the period the data covers and its "as of" date | all roles |
 
 - **Definitions come from the documents.** Response and resolution targets are the ones in the Ticket Handling Guide, and the risk signals are the three in the Customer Retention Playbook, so a metric and the policy it is measured against agree. Each view and column has a description stored in the database, for the tool to show the model.
-- **Two database roles.** `analytics_reader` can read the ticket views. `analytics_account_reader` can also read `v_account_health`. The backend will choose the role from the signed-in user's session, never from the model. Because they are separate roles, an analyst's query for account revenue fails in the database even if the tool's own checks are bypassed. Neither role can write, read the underlying tables, or read the app's tables. The migration creates the roles unable to sign in; `scripts.seed` gives each one the password from its URL in `.env`.
+- **Two database roles.** `analytics_reader` can read the ticket views. `analytics_account_reader` can also read `v_account_health`. The backend chooses the role from the signed-in user's session, never from the model. Because they are separate roles, an analyst's query for account revenue fails in the database even if the tool's own checks are bypassed. Neither role can write, read the underlying tables, or read the app's tables. The migration creates the roles unable to sign in; `scripts.seed` gives each one the password from its URL in `.env`.
 - **A fixed data window.** The data covers 2025-12-01 to 2026-11-30, and `as_of_date` (2026-12-01) stands in for today. "Last month" is always November 2026, so answers do not drift and the tests assert exact numbers.
 - **Business-day arithmetic is not in SQL.** Each ticket's due times are computed when the data is generated and stored with the ticket.
 
@@ -602,6 +622,8 @@ python -m scripts.ingest
 Then start the backend and frontend (see below), open http://localhost:3000, and sign in as `analyst@example.com` with password `demo-password`. To see the permission rules at work, ask "What is the maximum renewal discount for an at-risk customer?" as the analyst, which returns "insufficient evidence", then sign out and ask again as `manager@example.com`, which returns a cited answer. The [demo recording](docs/media/v0.1-demo.webm) shows this flow.
 
 To try an approval, start the MCP server as well. As the analyst, ask "Create a P2 ticket for ACC-1027: schedule a renewal call". In a private window, sign in as `manager@example.com`, open "Approvals" and approve it. The analyst's card changes to the new ticket number within a few seconds.
+
+With the MCP server running, a manager can also ask "What share of P1 tickets got a first response within target last quarter?" for a table (13 of 14, 92.9%), and "Write a report on P1 first-response performance last quarter against the support policy" for a cited report.
 
 ### Running the services
 

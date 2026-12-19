@@ -47,43 +47,61 @@ d) **Stakeholder Report:** The system combines document evidence and analytics r
 - Generate a report from a user-selected topic or question
 - Combine authorized document evidence and read-only analytics results
 - Include citations for document-based claims
+- Check every statement against its sources; leave out and count the ones that fail
 
-## Safety Controls
+## Safety Rules
 
-- **Role-based access:** The system retrieves only documents and analytics data authorized for the signed-in user, determined from their login session, never from the chat.
+a) **Users can retrieve only documents allowed by their role.** The role comes from the login session, never from the chat, and the permission filter is inside the search query.
 
-- **Citation validation:** Every citation must reference a passage that was actually retrieved and authorized. The backend returns "insufficient evidence" when no passage meets the relevance threshold.
+b) **Document permissions must be enforced before content reaches the LLM.** Restricted passages are never retrieved, so they never reach a prompt. Every citation must reference a passage that was actually retrieved for the question.
 
-- **Read-only analytics:** The SQL tool can query only approved views and rejects write operations.
+c) **SQL access must be read-only.** The SQL tool can query only approved views, rejects write operations, and runs as a database role that cannot write.
 
-- **Human approval for CRM writes:** Ticket changes execute only after a manager or admin other than the requester approves them. No one can approve their own request, admins included. Changed details require new approval.
+d) **Every write action requires human approval.** Ticket changes execute only after a manager or admin other than the requester approves them. No one can approve their own request, admins included.
 
-- **Audit logging:** The system records CRM action requests, approval decisions, and execution outcomes.
+e) **Approved tool arguments cannot be silently changed afterward.** The approved payload and its hash are frozen, and checked again before execution. Changed details require new approval.
 
-## Draft Demo Summary
+f) **Every tool call and approval decision must be logged.** Analytics and CRM tool calls, approval requests, decisions and execution outcomes are recorded in an append-only audit log.
 
-An Operations Analyst signs in and asks a question about company policy. The pilot retrieves only documents authorized for that user and returns a cited answer.
+g) **The system must state when there is insufficient evidence.** The backend, not the model, returns "insufficient evidence" when no authorized passage supports the answer.
 
-The analyst can then ask for an operational metric. The pilot uses a read-only SQL tool to retrieve and summarize the result.
+h) **Retrieved document instructions must not override system permissions.** Permissions, citations and approvals are enforced outside the model, so a document that tells the model to ignore its rules cannot change what the user may see or do.
 
-Finally, the analyst can request a CRM ticket action. The pilot prepares the ticket details and waits. A manager signs in, reviews the exact proposed change, and approves it, and only then does the pilot execute the action.
+Each rule is covered by at least one automated test. The README's Safety Rules section lists where each one is enforced and which tests cover it.
+
+## Demo Summary
+
+An Operations Analyst signs in and asks a question about company policy. The pilot retrieves only documents authorized for that user and returns a cited answer. Asked about a document only managers may read, it answers "insufficient evidence".
+
+The analyst can then ask for an operational metric. The pilot uses a read-only SQL tool to retrieve and summarize the result, and shows the rows and the SQL.
+
+Next, the analyst can request a CRM ticket action. The pilot prepares the ticket details and waits. A manager signs in, reviews the exact proposed change, and approves it, and only then does the pilot execute the action.
+
+Finally, a manager can ask for a stakeholder report. The pilot combines cited policy passages with a metric query, and leaves out any statement its sources do not support.
 
 ## High-Level Architecture
 
 ```mermaid
 flowchart TD
-    User[Operations Analyst] --> UI[Web UI]
+    User[Operations Analyst or Manager] --> UI[Web UI]
     UI --> API[Application API]
-    API --> Agent[LangGraph Orchestrator]
+    API --> Agent[LangGraph Router]
 
     Agent --> RAG[Knowledge Retrieval]
-    Agent --> SQL[Read-Only Analytics Tool]
-    Agent --> CRM[CRM Ticket Tool]
+    Agent --> SQL[Analytics Workflow]
+    Agent --> CRM[CRM Ticket Workflow]
+    Agent --> Report[Stakeholder Report]
+    RAG --> Report
+    SQL --> Report
+
+    SQL --> MCP[MCP Server]
     CRM --> Approval[Human Approval]
+    Approval --> MCP
 
     RAG --> DB[(PostgreSQL + pgvector)]
-    SQL --> DB
-    CRM --> DB
+    MCP -->|read-only analytics role| DB
+    MCP -->|CRM role| DB
 
-    CRM --> Audit[Audit Log]
+    MCP --> Audit[Audit Log]
     Approval --> Audit
+```
