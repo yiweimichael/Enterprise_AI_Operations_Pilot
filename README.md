@@ -611,7 +611,7 @@ To try an approval, start the MCP server as well. As the analyst, ask "Create a 
 | MCP server | `python server.py` | http://127.0.0.1:8001/mcp, health at `/healthz` |
 | Frontend | `npm install` then `npm run dev` | http://localhost:3000 |
 
-The frontend proxies `/api/*` to the backend, so the browser talks to a single origin.
+The frontend proxies `/api/*` to the backend, so the browser talks to a single origin. The proxy waits up to 3 minutes for an answer (`experimental.proxyTimeout` in `next.config.ts`). Next.js's default of 30 seconds is shorter than a report takes, and the proxy would answer 500 while the backend was still working.
 
 ### Database commands (from `backend/`)
 
