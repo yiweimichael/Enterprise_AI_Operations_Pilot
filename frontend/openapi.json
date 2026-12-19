@@ -190,6 +190,16 @@
             "title": "Insufficient Evidence",
             "type": "boolean"
           },
+          "report": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Report"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "table": {
             "anyOf": [
               {
@@ -374,6 +384,90 @@
           "password"
         ],
         "title": "LoginRequest",
+        "type": "object"
+      },
+      "Report": {
+        "description": "A stakeholder report: sections of statements, each backed by cited passages,\nthe query result, or both.",
+        "properties": {
+          "notes": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Notes",
+            "type": "array"
+          },
+          "sections": {
+            "items": {
+              "$ref": "#/components/schemas/ReportSection"
+            },
+            "title": "Sections",
+            "type": "array"
+          },
+          "statements_removed": {
+            "title": "Statements Removed",
+            "type": "integer"
+          },
+          "title": {
+            "title": "Title",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "sections",
+          "statements_removed",
+          "notes"
+        ],
+        "title": "Report",
+        "type": "object"
+      },
+      "ReportSection": {
+        "properties": {
+          "heading": {
+            "title": "Heading",
+            "type": "string"
+          },
+          "statements": {
+            "items": {
+              "$ref": "#/components/schemas/ReportStatement"
+            },
+            "title": "Statements",
+            "type": "array"
+          }
+        },
+        "required": [
+          "heading",
+          "statements"
+        ],
+        "title": "ReportSection",
+        "type": "object"
+      },
+      "ReportStatement": {
+        "description": "One checked statement in a report.",
+        "properties": {
+          "chunk_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "title": "Chunk Ids",
+            "type": "array"
+          },
+          "from_table": {
+            "title": "From Table",
+            "type": "boolean"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          }
+        },
+        "required": [
+          "text",
+          "chunk_ids",
+          "from_table"
+        ],
+        "title": "ReportStatement",
         "type": "object"
       },
       "ResultTable": {

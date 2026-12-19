@@ -2,8 +2,9 @@
 
 The message runs through the chat graph (app/workflows/graph.py), whose state is
 checkpointed per conversation thread. The router sends it to one workflow: a cited
-answer from documents, figures from an analytics query, or a ticket change that is
-drafted and then waits for approval (see app/approvals.py). Non-streaming for now: the
+answer from documents, figures from an analytics query, a stakeholder report that
+combines both, or a ticket change that is drafted and then waits for approval (see
+app/approvals.py). Non-streaming for now: the
 response is sent once the answer is complete and checked. The user's role comes from
 the session cookie, so the documents searched and the analytics views queried are
 limited to what that role may read.

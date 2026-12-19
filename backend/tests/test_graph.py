@@ -57,7 +57,7 @@ def run(workflows, llm: FakeLLM, question: str = "Say hello") -> dict:
 
 
 def test_the_registered_workflows():
-    assert [workflow.name for workflow in WORKFLOWS] == ["knowledge", "analytics", "crm"]
+    assert [workflow.name for workflow in WORKFLOWS] == ["knowledge", "analytics", "crm", "report"]
 
 
 def test_a_registered_workflow_is_routed_to_by_the_model():

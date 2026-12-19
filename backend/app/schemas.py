@@ -199,14 +199,50 @@ class Approval(BaseModel):
     can_decide: bool
 
 
-class ChatReply(CitedAnswer):
-    """An answer with what backs it: cited passages, the rows of a query, or an
-    approval request."""
+class ReportStatement(BaseModel):
+    """One checked statement in a report."""
 
-    # The chunks the claims cite, each once, in the order first cited.
+    text: str
+    # Passages that support it, each retrieved for this report and readable by the user.
+    chunk_ids: list[uuid.UUID]
+    # True when its figures come from the report's query result (the reply's `table`).
+    # Each figure it states was found in that result, or in its quotes.
+    from_table: bool
+
+
+class ReportSection(BaseModel):
+    heading: str
+    statements: list[ReportStatement]
+
+
+class Report(BaseModel):
+    """A stakeholder report: sections of statements, each backed by cited passages,
+    the query result, or both."""
+
+    # The title and each heading use only words of the statements under them, plus
+    # plain label words; the backend replaces one that says more with a plain label.
+    title: str
+    sections: list[ReportSection]
+    # Statements the model wrote that were left out because nothing backed them.
+    statements_removed: int
+    # What the report could not draw on, what was left out, and which labels were
+    # replaced, written by the backend.
+    notes: list[str]
+
+
+class ChatReply(CitedAnswer):
+    """An answer with what backs it: cited passages, the rows of a query, a report,
+    or an approval request."""
+
+    # The chunks the claims, or the report's statements, cite, each once, in the
+    # order first cited.
     citations: list[Citation]
-    # Set for an analytics answer. `claims` and `citations` are then empty.
+    # Set for an analytics answer, and for a report that used figures. For an
+    # analytics answer, `claims` and `citations` are then empty.
     table: ResultTable | None = None
+    # Set for a report. `answer` is then its title, and `claims` is empty: the
+    # statements and their citations are in the report.
+    report: Report | None = None
     # Set when the message asked for a ticket change: the request as it stood when
     # this reply was written. Load /approvals/{id} for its current status.
     approval: Approval | None = None

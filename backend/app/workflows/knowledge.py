@@ -5,12 +5,14 @@ Two nodes: `retrieve` finds passages the signed-in user's role may read, and
 app/services/answers.py). An answer that fails the checks raises LLMError.
 """
 
+import uuid
+from collections.abc import Iterable
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.runtime import Runtime
 
-from app.schemas import ChatReply, Citation, CitedAnswer, Passage
+from app.schemas import ChatReply, Citation, Passage
 from app.services.answers import answer_question
 from app.services.retrieval import knowledge_search
 from app.workflows.base import Workflow
@@ -33,13 +35,15 @@ def retrieve(state: KnowledgeState, runtime: Runtime[ChatContext]) -> dict:
 def answer(state: KnowledgeState, runtime: Runtime[ChatContext]) -> dict:
     passages = state["passages"]
     cited = answer_question(state["question"], passages, runtime.context.llm)
-    return {"reply": ChatReply(**cited.model_dump(), citations=cited_passages(cited, passages))}
+    chunk_ids = (chunk_id for claim in cited.claims for chunk_id in claim.chunk_ids)
+    citations = cited_passages(chunk_ids, passages)
+    return {"reply": ChatReply(**cited.model_dump(), citations=citations)}
 
 
-def cited_passages(answer: CitedAnswer, passages: list[Passage]) -> list[Citation]:
-    """The passages `answer` cites, each once, in the order first cited."""
+def cited_passages(chunk_ids: Iterable[uuid.UUID], passages: list[Passage]) -> list[Citation]:
+    """The passages `chunk_ids` name, each once, in the order first named."""
     by_id = {passage.chunk_id: passage for passage in passages}
-    cited = dict.fromkeys(chunk_id for claim in answer.claims for chunk_id in claim.chunk_ids)
+    cited = dict.fromkeys(chunk_ids)
     return [
         Citation.model_validate(by_id[chunk_id].model_dump(exclude={"similarity"}))
         for chunk_id in cited

@@ -253,6 +253,7 @@ export interface components {
             claims: components["schemas"]["Claim"][];
             /** Insufficient Evidence */
             insufficient_evidence: boolean;
+            report?: components["schemas"]["Report"] | null;
             table?: components["schemas"]["ResultTable"] | null;
             /**
              * Thread Id
@@ -331,6 +332,40 @@ export interface components {
             email: string;
             /** Password */
             password: string;
+        };
+        /**
+         * Report
+         * @description A stakeholder report: sections of statements, each backed by cited passages,
+         *     the query result, or both.
+         */
+        Report: {
+            /** Notes */
+            notes: string[];
+            /** Sections */
+            sections: components["schemas"]["ReportSection"][];
+            /** Statements Removed */
+            statements_removed: number;
+            /** Title */
+            title: string;
+        };
+        /** ReportSection */
+        ReportSection: {
+            /** Heading */
+            heading: string;
+            /** Statements */
+            statements: components["schemas"]["ReportStatement"][];
+        };
+        /**
+         * ReportStatement
+         * @description One checked statement in a report.
+         */
+        ReportStatement: {
+            /** Chunk Ids */
+            chunk_ids: string[];
+            /** From Table */
+            from_table: boolean;
+            /** Text */
+            text: string;
         };
         /**
          * ResultTable

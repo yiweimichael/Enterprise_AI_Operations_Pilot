@@ -19,6 +19,7 @@ The returned answer has the shape {answer, claims: [{text, chunk_ids}]}.
 import re
 import uuid
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from pydantic import BaseModel, Field
 
@@ -96,6 +97,11 @@ def answer_question(question: str, passages: Sequence[Passage], llm: LLM) -> Cit
 
 
 def build_prompt(question: str, passages: Sequence[Passage]) -> str:
+    return format_passages(passages) + f"\n\nQuestion: {question}"
+
+
+def format_passages(passages: Sequence[Passage]) -> str:
+    """The passages as tagged blocks, each with the chunk_id a citation must name."""
     blocks = []
     for passage in passages:
         section = f' section="{passage.section}"' if passage.section else ""
@@ -103,12 +109,12 @@ def build_prompt(question: str, passages: Sequence[Passage]) -> str:
             f'<passage chunk_id="{passage.chunk_id}" document="{passage.document_title}"'
             f"{section}>\n{passage.content}\n</passage>"
         )
-    return "\n\n".join(blocks) + f"\n\nQuestion: {question}"
+    return "\n\n".join(blocks)
 
 
 def validate_citations(draft: DraftAnswer, passages: Sequence[Passage]) -> CitedAnswer:
     """`draft` as a CitedAnswer, if every citation is backed by a retrieved passage."""
-    words_by_chunk = {passage.chunk_id: _words(passage.content) for passage in passages}
+    words_by_chunk = passage_words(passages)
     problems: list[str] = []
     claims: list[Claim] = []
 
@@ -119,28 +125,11 @@ def validate_citations(draft: DraftAnswer, passages: Sequence[Passage]) -> Cited
         if not draft_claim.citations:
             problems.append(f"{label} cites no passage")
 
-        chunk_ids: list[uuid.UUID] = []
-        quoted: set[str] = set()
-        for citation in draft_claim.citations:
-            chunk_id = _parse_uuid(citation.chunk_id)
-            if chunk_id is None or chunk_id not in words_by_chunk:
-                problems.append(f"{label} cites {citation.chunk_id!r}, which was not retrieved")
-                continue
-            quote = _words(citation.quote)
-            if len(quote) < MIN_QUOTE_WORDS:
-                problems.append(f"{label} quotes fewer than {MIN_QUOTE_WORDS} words")
-            elif not _contains(words_by_chunk[chunk_id], quote):
-                problems.append(
-                    f"{label} quotes {citation.quote!r}, which is not in chunk {chunk_id}"
-                )
-            else:
-                quoted.update(quote)
-            if chunk_id not in chunk_ids:
-                chunk_ids.append(chunk_id)
-
-        if missing := [n for n in _numbers(draft_claim.text) if n not in quoted]:
+        checked = check_citations(draft_claim.citations, words_by_chunk, label)
+        problems.extend(checked.problems)
+        if missing := [n for n in numbers(draft_claim.text) if n not in checked.quoted]:
             problems.append(f"{label} states {', '.join(missing)}, which its quotes do not")
-        claims.append(Claim(text=draft_claim.text, chunk_ids=chunk_ids))
+        claims.append(Claim(text=draft_claim.text, chunk_ids=checked.chunk_ids))
 
     if problems:
         raise CitationError(problems)
@@ -152,7 +141,45 @@ def validate_citations(draft: DraftAnswer, passages: Sequence[Passage]) -> Cited
     return CitedAnswer(answer=draft.answer, claims=claims, insufficient_evidence=False)
 
 
-def _words(text: str) -> list[str]:
+@dataclass(frozen=True)
+class CheckedCitations:
+    # The cited chunks that were retrieved, each once, in the order first cited.
+    chunk_ids: list[uuid.UUID]
+    # The words of every quote that was found in its chunk.
+    quoted: set[str]
+    problems: list[str]
+
+
+def passage_words(passages: Sequence[Passage]) -> dict[uuid.UUID, list[str]]:
+    """Each passage's words, by chunk id, for `check_citations`."""
+    return {passage.chunk_id: words(passage.content) for passage in passages}
+
+
+def check_citations(
+    citations: Sequence[DraftCitation], words_by_chunk: dict[uuid.UUID, list[str]], label: str
+) -> CheckedCitations:
+    """Checks that each citation names a retrieved chunk and quotes it word for word."""
+    problems: list[str] = []
+    chunk_ids: list[uuid.UUID] = []
+    quoted: set[str] = set()
+    for citation in citations:
+        chunk_id = _parse_uuid(citation.chunk_id)
+        if chunk_id is None or chunk_id not in words_by_chunk:
+            problems.append(f"{label} cites {citation.chunk_id!r}, which was not retrieved")
+            continue
+        quote = words(citation.quote)
+        if len(quote) < MIN_QUOTE_WORDS:
+            problems.append(f"{label} quotes fewer than {MIN_QUOTE_WORDS} words")
+        elif not _contains(words_by_chunk[chunk_id], quote):
+            problems.append(f"{label} quotes {citation.quote!r}, which is not in chunk {chunk_id}")
+        else:
+            quoted.update(quote)
+        if chunk_id not in chunk_ids:
+            chunk_ids.append(chunk_id)
+    return CheckedCitations(chunk_ids=chunk_ids, quoted=quoted, problems=problems)
+
+
+def words(text: str) -> list[str]:
     """Lowercase words and numbers, so case, punctuation, and markdown do not matter.
 
     "- Hotel: up to **$2,500** per night" becomes [hotel, up, to, 2,500, per, night].
@@ -161,9 +188,9 @@ def _words(text: str) -> list[str]:
     return _WORD.findall(text.casefold())
 
 
-def _numbers(text: str) -> list[str]:
+def numbers(text: str) -> list[str]:
     """The words in `text` that contain a digit, each once, in order."""
-    return list(dict.fromkeys(word for word in _words(text) if any(c.isdigit() for c in word)))
+    return list(dict.fromkeys(word for word in words(text) if any(c.isdigit() for c in word)))
 
 
 def _contains(words: list[str], quote: list[str]) -> bool:
