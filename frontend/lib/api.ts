@@ -57,6 +57,7 @@ export type Citation = Schemas["Citation"];
 export type Claim = Schemas["Claim"];
 export type ChatResponse = Schemas["ChatResponse"];
 export type ResultTable = Schemas["ResultTable"];
+export type Report = Schemas["Report"];
 export type Approval = Schemas["Approval"];
 export type Ticket = Schemas["Ticket"];
 type LoginRequest = Schemas["LoginRequest"];

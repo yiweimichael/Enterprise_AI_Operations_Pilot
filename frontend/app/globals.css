@@ -570,6 +570,52 @@ button:disabled {
   white-space: pre;
 }
 
+/* A stakeholder report: checked statements in sections, with what backs each one. */
+.report {
+  white-space: normal;
+}
+
+.report-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.report-notes {
+  margin: 10px 0 0;
+  padding: 8px 10px 8px 26px;
+  border-radius: 6px;
+  background: var(--warn-soft);
+  font-size: 14px;
+}
+
+.report-heading {
+  margin: 16px 0 4px;
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.report-paragraph {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.data-tag {
+  display: inline-block;
+  height: 20px;
+  margin-left: 2px;
+  padding: 0 5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--background);
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  text-transform: uppercase;
+  vertical-align: 1px;
+}
+
 /* An approval request: the change that was asked for, and its decision. */
 .badge {
   display: inline-block;

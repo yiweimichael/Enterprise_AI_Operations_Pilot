@@ -2,7 +2,8 @@
 
 // Chat with cited answers. Each answer lists its claims with numbered citations;
 // clicking one opens the exact source passage the backend checked it against. An
-// answer from analytics data shows the query's rows as a table instead, and a
+// answer from analytics data shows the query's rows as a table instead, a report
+// shows its sections with citations and the rows its figures came from, and a
 // request to change a ticket shows the approval request it is waiting on.
 
 import {
@@ -16,6 +17,7 @@ import {
 
 import ApprovalPanel from "@/components/ApprovalPanel";
 import Markdown from "@/components/Markdown";
+import ReportView from "@/components/ReportView";
 import ResultTable from "@/components/ResultTable";
 import TrackedApproval from "@/components/TrackedApproval";
 import {
@@ -42,6 +44,7 @@ const EXAMPLE_QUESTIONS = [
   "What is the maximum renewal discount for an at-risk customer?",
   "How many tickets were opened last month, by priority?",
   "Create a P2 ticket for ACC-1027: schedule a renewal call",
+  "Write a report on P1 first-response performance against the support policy",
 ];
 
 // A full page load, not a client navigation: with Cache Components, Next.js keeps a
@@ -205,11 +208,15 @@ export default function Chat() {
           <div className="transcript" aria-live="polite">
             {turns.length === 0 && (
               <div className="empty">
-                <h2>Ask about company documents or support metrics, or request a ticket</h2>
+                <h2>
+                  Ask about company documents or support metrics, request a ticket, or ask for a
+                  report
+                </h2>
                 <p className="muted">
-                  Answers use only the documents and data your role can read. A statement from a
-                  document links to its source, and figures come with the query behind them. A
-                  ticket change is only made after a manager or admin other than you approves it.
+                  Answers and reports use only the documents and data your role can read. A
+                  statement from a document links to its source, and figures come with the query
+                  behind them. A ticket change is only made after a manager or admin other than you
+                  approves it.
                 </p>
                 <div className="examples">
                   {EXAMPLE_QUESTIONS.map((question) => (
@@ -321,7 +328,9 @@ function Answer({
 
   return (
     <div className="bubble answer">
-      {segments ? (
+      {response.report ? (
+        <ReportView report={response.report} marker={marker} />
+      ) : segments ? (
         <p className="answer-text inline-claims">
           {segments.map((segment, i) => (
             <span key={i}>
@@ -336,7 +345,12 @@ function Answer({
         <Markdown text={response.answer} />
       )}
 
-      {response.table && <ResultTable table={response.table} />}
+      {response.table && (
+        <>
+          {response.report && <h3>Figures</h3>}
+          <ResultTable table={response.table} />
+        </>
+      )}
 
       {response.approval && <TrackedApproval initial={response.approval} viewer={viewer} />}
 
