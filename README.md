@@ -17,7 +17,7 @@ A secure, permission-aware AI operations pilot for enterprise knowledge search, 
 - [x] **Phase 6: LangGraph orchestration.** The chat runs as a LangGraph graph: a router node, then one workflow. The graph was built before any tools, so later workflows plug in without changes to it. Each conversation's state is checkpointed in Postgres under its `thread_id`
 - [x] **Phase 7: Analytics through MCP.** Metric questions are answered with one read-only SQL query, written by the model and run by an MCP tool. The SQL is checked with sqlglot and runs as a read-only database role chosen from the user's session. The chat shows the rows as a table with the SQL behind them, and every tool call is written to the audit log. See [Analytics Data](#analytics-data), [Analytics Tool](#analytics-tool) and [Analytics Route](#analytics-route)
 - [x] **Phase 8: CRM tickets with human approval.** A request to create or update a ticket is drafted by the model, validated, and stored as an approval request with its exact payload and hash. The chat thread pauses until a manager or admin other than the requester decides. An approved request is carried out once, through an MCP CRM tool that checks the approval for itself, and every step is written to the audit log. See [CRM Approval](#crm-approval)
-- [ ] Phase 9: Stakeholder reports
+- [x] **Phase 9: Stakeholder reports.** A request for a report is planned into document searches and one metric question, and the evidence is gathered by the knowledge and analytics workflows' own nodes. The model writes sections of statements, and the backend checks each one: its citations against the retrieved passages, and every figure against its quotes or the query result. A statement that fails is left out and counted. See [Stakeholder Report](#stakeholder-report)
 - [ ] Phase 10: MVP wrap-up
 
 ## Architecture
@@ -194,19 +194,25 @@ flowchart LR
     subgraph C [crm workflow]
         Draft[draft_ticket_action] --> Request["request_approval: pauses"] --> Execute[execute_approved_action]
     end
+    Router -->|report| R
+    subgraph R [report workflow]
+        RViews[load_views] --> Plan[plan] --> RRetrieve[retrieve] --> RWrite[write_sql] --> RRun[run_sql] --> Report["write_report + check statements"]
+    end
     K --> E([end])
     A --> E
     C --> E
+    R --> E
 ```
 
-- **Router.** Picks the workflow for the message: knowledge, analytics or CRM. The model chooses using each workflow's description. Its structured output accepts only registered names, so it cannot route anywhere else.
+- **Router.** Picks the workflow for the message: knowledge, analytics, CRM or report. The model chooses using each workflow's description. Its structured output accepts only registered names, so it cannot route anywhere else.
 - **Knowledge workflow.** Its `retrieve` and `answer` nodes are the steps described in [Cited Answers](#cited-answers), unchanged.
 - **Analytics workflow.** See [Analytics Route](#analytics-route).
 - **CRM workflow.** See [CRM Approval](#crm-approval).
+- **Report workflow.** See [Stakeholder Report](#stakeholder-report). It is built from the knowledge and analytics workflows' nodes.
 
 ### Adding a workflow
 
-Because the graph exists before any tools, a later workflow (analytics, CRM, reports) needs only its own module and one line in [`registry.py`](backend/app/workflows/registry.py). The graph, router, and checkpointer stay as they are. Analytics was added this way; because it needed a new client (the MCP analytics tool), it also added that client to the run context the endpoint builds. CRM was added the same way, with its own client. It is the first workflow that pauses, so the chat endpoint also learned to reply from a paused thread. A workflow ([`base.py`](backend/app/workflows/base.py)) has:
+Because the graph exists before any tools, a later workflow (analytics, CRM, reports) needs only its own module and one line in [`registry.py`](backend/app/workflows/registry.py). The graph, router, and checkpointer stay as they are. Analytics was added this way; because it needed a new client (the MCP analytics tool), it also added that client to the run context the endpoint builds. CRM was added the same way, with its own client. It is the first workflow that pauses, so the chat endpoint also learned to reply from a paused thread. The report workflow needed nothing beyond its module: it is built from the knowledge and analytics workflows' own nodes. A workflow ([`base.py`](backend/app/workflows/base.py)) has:
 
 - a name and a description, which the router shows to the model;
 - its own LangGraph subgraph, which reads `question` and must set `reply`. Everything else it needs, like the knowledge workflow's retrieved passages, stays in its own state. That state is checkpointed separately and starts empty on every run, so workflows can't read or overwrite each other's data;
@@ -466,12 +472,75 @@ The whole flow was also run by hand in a browser with the real model and MCP ser
 - **The account id is checked when drafting only.** `crm_tickets.account_id` is not a foreign key to the analytics data.
 - **The tool call's audit row is written after the call.** If the backend stops between the write and that row, the request stays `approved`; approving again returns the same ticket and records it.
 
+## Stakeholder Report
+
+A request such as "Write a report on P1 first-response performance last quarter against the support policy" goes to the report workflow ([`report.py`](backend/app/workflows/report.py)). It combines the documents and the analytics data the user's role may read into one cited report.
+
+```text
+load_views -> plan -> retrieve -> write_sql -> run_sql -> write_report
+                         |           ^            |
+                         |           +- refused --+
+                         +-----------------------------> write_report
+                            (no metric question, no SQL, or still refused)
+```
+
+1. **`load_views`** is the analytics workflow's node: the views the user's role may query.
+2. **`plan`** has the model turn the request into one to three document searches and one question for those views, or none. A report request makes a poor search query: "Write a report on P1 first-response performance…" scores 0.48 against the section it needs, below the 0.50 threshold, while "first response targets by ticket priority" scores 0.57.
+3. **`retrieve`** runs the knowledge workflow's `retrieve` node once per planned search and merges the passages.
+4. **`write_sql`** and **`run_sql`** are the analytics workflow's nodes, with their retries. `write_sql` is asked the planned question instead of the request.
+5. **`write_report`** has the model write a title and sections of statements. Each statement cites passages with quotes, says it rests on the query result, or both.
+
+Because the evidence comes from the other workflows' own nodes, a report sees exactly what a knowledge or analytics answer would: retrieval is filtered by the session's role, the query runs with that role, and every analytics tool call is audited. The nodes run one after another, because they share the request's database session.
+
+**Every statement is checked on its own**, by the backend, not the model:
+
+- Its citations pass the same checks as a [cited answer](#cited-answers)'s: a chunk retrieved for this report, and a quote of at least three words found word for word in it.
+- Every figure it states (any word with a digit, so "P1" and "2026" count) appears in its quotes or, if it rests on the query result, in that result. A number may be written as it is or rounded, and a share between 0 and 1 may be written as a percentage: 0.9285714 backs "92.9", 13.4 backs "13", and 2673000 backs "2,673,000". A figure worked out from the result, such as a difference or a total, is not backed, and neither is a fraction rounded to a whole number. Values the SQL filtered on (`'P1'` in `WHERE priority = 'P1'`) and parts of column names (`p90` in `p90_first_response_minutes`, which backs "P90" but not "90") also count, since the SQL and the column names are shown with the rows.
+- It is backed by at least one of the two, and the model's choice of source is checked too. The model says whether a statement rests on the result, and a document claim could otherwise pass as data with no citation. So:
+  - a statement that cites no passage must state at least one of the result's numeric values. "Every P1 ticket must be escalated", marked as data, is left out even though "P1" is in the rows;
+  - in a statement that cites a passage, a figure missing from its quotes may come from the result only as a numeric value. A code, a label or a fragment of a date does not count, so a policy statement cannot take "30" from a date like 2026-09-30;
+  - a statement that cites no passage may share at most 2 consecutive words with any retrieved passage. Text taken from a document must cite it, even when its figures happen to be in the result. "P1 tickets need a first response within 13 minutes", marked as data, is left out even when 13 is a value in the rows. The threshold comes from real reports: data statements shared at most 2 consecutive words with the documents, and statements restating a document shared 3–23.
+
+**Every document-based statement therefore has a citation that passed the checks.** A statement either cites a passage, or ties itself to the result through a value it states without repeating a passage's wording.
+
+**A statement that fails is left out**, and the report says how many were. A cited answer is rejected as a whole instead, because its prose may repeat the unsupported text. A report has no prose outside its statements, so dropping one removes that text completely. The title and headings are checked as well. Each of their words must appear in the statements they head, compared by a rough stem so "targets" matches "target" (for the title, in any kept statement). The exceptions are joining words ("and", "of", "against") and plain label words ("Overview", "Monthly", "Results"). A word with a digit must match exactly. A heading that fails is replaced with a label naming what backs its section ("From the documents", "From the data", or both). A title that fails becomes "Report". Either way, a note says so. "Escalation is mandatory" over statements that never say "mandatory" is replaced. If every statement fails, the chat returns 502. If the model writes none, or there were no passages and no rows, the reply is "insufficient evidence".
+
+The reply's `report` holds the sections, each statement's `chunk_ids` and `from_table`, the number of statements left out, and notes written by the backend: no matching passages, no figures and why, statements left out, or labels replaced. `citations` lists the cited passages, and `table` the rows and SQL. The chat shows the report with citation markers after each statement, a "data" tag on statements that use the figures, and the rows and sources under it.
+
+The tests script the model, retrieval and the analytics service. They check:
+
+- what the reply contains;
+- that retrieval and every tool call use the session's role;
+- that the plan steers the reused nodes while the thread keeps the employee's request;
+- each way a statement can fail, with the count and notes that result. This includes a policy claim marked as data with no citation, policy text marked as data whose figure is in the result, and a cited statement taking a date fragment or a code from the result;
+- the overlap threshold from both sides: 2 shared words pass and 3 do not;
+- reports without figures and reports without passages;
+- the title and headings that are replaced, the ones that are kept, and which labels a statement backs;
+- which figures a result backs;
+- the audit rows through `/api/chat`.
+
+Removing any one check from `report.py` makes a test fail. The demo request was also run several times with the real model and MCP server, as a manager and as an analyst, and in a browser. The manager's report states that 13 of 14 P1 tickets (92.9%) met the 30-minute first-response target in Q3 2026. That matches the dataset's answer.
+
+### Known limitations
+
+- **A report takes about 30 seconds.** It makes four model calls (route, plan, SQL, report), plus any SQL retries, one after another, and nothing is streamed.
+- **Correct statements can be left out.** Any word with a digit counts as a figure. A statement that rewords one ("90th percentile" for a `p90` column, or "L3" when the quote does not include it) is dropped. The report counts how many were left out but does not say which.
+- **One query per report.** The plan asks a single metric question, so a report that needs two unrelated sets of figures gets one of them.
+- **A made-up claim can pass as data if its number happens to be in the result.** "P1 tickets have a resolution target of 14 hours", marked as data with no citation, is kept when 14 is one of the result's values, for example a ticket count. Its words are in no document, so the overlap check does not see it. A policy claim reworded enough to share at most 2 consecutive words with its passage also passes. In a statement that cites a passage, a number missing from the quote can likewise match a value in the result by chance.
+  - **Not planned: a source label for each figure.** The backend can only check that a value exists in the named source, not what it means. A per-figure label would change the output format and the prompt without verifying anything new.
+  - **Ways to close it:** tie each figure to a result column whose name must appear in the sentence, or have the backend write the data statements itself, at the cost of table-like prose.
+- **The overlap threshold has a thin margin.** It was set from the demo reports, where the closest document statement shared 3 words and the closest data statement 2. A data statement that happens to repeat 3 words of a passage ("P1 tickets need …") is left out.
+- **Statements that use the figures are checked only for their figures.** A statement that states one correct value and reads the rest of the result wrongly ("14 tickets were opened, most of them late") is not caught. The rows are shown under the report.
+- **Headings are checked by their words, not their meaning.** A heading built from its statements' words can still reorder them into a claim they don't make. The stemming is rough, so some correct headings are replaced ("Process" does not match "processes").
+- **A report needs the analytics service** for the data's "today", even when it uses no figures. When the service is down, a report request returns 503.
+
 ## Frontend
 
 The Next.js app has two pages:
 
 - **`/login`.** Email and password sign-in through `POST /api/auth/login`. The backend sets the httpOnly session cookie, so frontend code never sees the token. A visitor who is already signed in goes straight to the chat.
 - **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`, with the conversation's `thread_id` after the first answer. An analytics answer is followed by its rows as a table and a collapsible SQL block (see [Analytics Route](#analytics-route)). A document answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
+- **Reports.** A report answer shows its title, any notes (evidence that was missing, statements left out), and each section as a paragraph of statements. Each statement is followed by numbered citation markers and, if its figures come from the query result, a "data" tag. The rows, the SQL and the sources follow. The title and headings are rendered as text, and statements go through the same sanitizing Markdown renderer as answers (see [Stakeholder Report](#stakeholder-report)).
 - **Approvals panel.** Opens beside the chat from the "Approvals" button, which shows how many requests are waiting for the signed-in user's decision. Each request is a card with the frozen payload and a short fingerprint of its hash; an update is shown as a table of the changed fields, before and after. Approve and Reject appear only for someone who may decide. The same card appears in the chat under the message that made the request, and reloads from the server every 5 seconds while the request is open, so the requester sees the outcome without refreshing. The status always comes from the server. While a decision is being sent the buttons are disabled and further clicks are ignored, so a double click sends one request; the backend would also refuse a second one. Every value is rendered as text.
 
 `proxy.ts` sends visitors without a session cookie from `/` to `/login`. It does not verify the cookie, because only the backend has the signing key. An expired session is caught when `/api/auth/me` or `/api/chat` returns 401, and the user is sent back to `/login`.
@@ -571,7 +640,7 @@ CI also re-exports `openapi.json` and regenerates `lib/api-types.ts`, and fails 
 ## Project Structure
 
 ```text
-frontend/               Next.js chat and approval interface
+frontend/               Next.js chat, report and approval interface
 backend/                FastAPI API, LangGraph workflows, RAG, and approvals
 backend/migrations/     Alembic database migrations
 backend/scripts/        Seed, reset, ingestion, and OpenAPI export commands
