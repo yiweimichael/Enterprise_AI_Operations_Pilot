@@ -193,7 +193,12 @@ def request_approval(state: CrmState, runtime: Runtime[ChatContext]) -> dict:
     if request_id is None or payload is None:
         raise RuntimeError("request_approval was reached without a draft.")
     approvals.request_approval(
-        context.db, uuid.UUID(request_id), context.user, context.thread_id, payload
+        context.db,
+        uuid.UUID(request_id),
+        context.user,
+        context.thread_id,
+        payload,
+        model=context.llm.model,
     )
     # The value a resume passes back is ignored: the decision is read from the database.
     interrupt({APPROVAL_REQUEST_ID: request_id})

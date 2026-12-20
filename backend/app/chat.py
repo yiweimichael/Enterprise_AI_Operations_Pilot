@@ -7,13 +7,15 @@ combines both, or a ticket change that is drafted and then waits for approval (s
 app/approvals.py). Non-streaming for now: the
 response is sent once the answer is complete and checked. The user's role comes from
 the session cookie, so the documents searched and the analytics views queried are
-limited to what that role may read.
+limited to what that role may read. A message may choose the model that answers it
+(Opus, Sonnet or Haiku); the reply says which model wrote it.
 """
 
 import functools
 import logging
 import uuid
-from dataclasses import dataclass
+from collections.abc import Callable
+from dataclasses import dataclass, replace
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
@@ -34,7 +36,7 @@ from app.integrations.mcp_client import (
     get_crm_client,
 )
 from app.models import EMBEDDING_DIMENSIONS
-from app.schemas import ChatRequest, ChatResponse, CurrentUser
+from app.schemas import ChatRequest, ChatResponse, CurrentUser, ModelChoice
 from app.services import approvals
 from app.services.audit import AuditedAnalyticsClient, AuditedCrmClient
 from app.workflows.crm import APPROVAL_REQUEST_ID
@@ -65,6 +67,31 @@ def get_chat_llm() -> LLM:
         return get_llm(get_settings())
     except ValueError as error:
         raise _not_configured(error) from None
+
+
+# The models a message may ask for. The browser sends one of these names, never a model
+# ID, so a request can only run on a model listed here.
+CHAT_MODELS: dict[ModelChoice, str] = {
+    "opus": "claude-opus-5-5",
+    "sonnet": "claude-sonnet-5-5",
+    "haiku": "claude-haiku-5-5",
+}
+
+ModelPicker = Callable[[ModelChoice], LLM]
+
+
+# One client per model, each reused like the default one.
+@functools.cache
+def _llm_for_model(model: str) -> LLM:
+    try:
+        return get_llm(get_settings(), model)
+    except ValueError as error:
+        raise _not_configured(error) from None
+
+
+def get_model_picker() -> ModelPicker:
+    """The client for a model chosen in the chat. A dependency, so tests can replace it."""
+    return lambda choice: _llm_for_model(CHAT_MODELS[choice])
 
 
 @functools.cache
@@ -112,8 +139,11 @@ def run_context(
         db=db,
         embedder=services.embedder,
         llm=services.llm,
-        # Every analytics tool call in this run is written to audit_logs.
-        analytics=AuditedAnalyticsClient(services.analytics, db, user, thread_id),
+        # Every analytics tool call in this run is written to audit_logs, with the
+        # model that wrote its SQL.
+        analytics=AuditedAnalyticsClient(
+            services.analytics, db, user, thread_id, model=services.llm.model
+        ),
         # Likewise every CRM tool call.
         crm=AuditedCrmClient(services.crm, db),
         thread_id=thread_id,
@@ -144,7 +174,11 @@ def chat(
     db: Annotated[Session, Depends(get_db)],
     services: Annotated[ChatServices, Depends(get_chat_services)],
     graph: Annotated[ChatGraph, Depends(get_chat_graph)],
+    pick_model: Annotated[ModelPicker, Depends(get_model_picker)],
 ) -> ChatResponse:
+    if body.model is not None:
+        # Every model call in this run (routing included) uses the chosen model.
+        services = replace(services, llm=pick_model(body.model))
     thread_id = body.thread_id or uuid.uuid4()
     if body.thread_id is not None:
         # A new message replaces a ticket change still waiting for approval in this
@@ -179,4 +213,4 @@ def chat(
         reply = state["reply"]
     if reply is None:
         raise RuntimeError("The chat graph finished without a reply.")
-    return ChatResponse(**reply.model_dump(), thread_id=thread_id)
+    return ChatResponse(**reply.model_dump(), thread_id=thread_id, model=services.llm.model)

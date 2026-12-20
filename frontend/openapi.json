@@ -137,6 +137,22 @@
             "title": "Message",
             "type": "string"
           },
+          "model": {
+            "anyOf": [
+              {
+                "enum": [
+                  "opus",
+                  "sonnet",
+                  "haiku"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
           "thread_id": {
             "anyOf": [
               {
@@ -190,6 +206,10 @@
             "title": "Insufficient Evidence",
             "type": "boolean"
           },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          },
           "report": {
             "anyOf": [
               {
@@ -221,7 +241,8 @@
           "claims",
           "insufficient_evidence",
           "citations",
-          "thread_id"
+          "thread_id",
+          "model"
         ],
         "title": "ChatResponse",
         "type": "object"

@@ -384,7 +384,7 @@ def test_a_request_that_is_not_approved_cannot_be_executed(desk, people, client)
     with pytest.raises(ActionRejected, match="is pending, not approved"):
         desk.crm.create_ticket(request_id, CREATE_PAYLOAD)
     config = thread_config(people["analyst"], uuid.UUID(reply["thread_id"]))
-    services = chat.ChatServices(embedder=None, llm=None, analytics=None, crm=desk.crm)
+    services = chat.ChatServices(embedder=None, llm=FakeLLM(), analytics=None, crm=desk.crm)
     context = chat.run_context(services, session, people["analyst"], uuid.UUID(reply["thread_id"]))
     with pytest.raises(RuntimeError, match="has not been decided"):
         desk.graph.invoke(Command(resume={"decision": "approved"}), config, context=context)
@@ -571,6 +571,7 @@ def test_every_step_of_an_approved_change_is_audited(desk, people):
                 # The exact payload, so the record stands on its own.
                 "payload": CREATE_PAYLOAD,
                 "payload_hash": about["payload_hash"],
+                "model": "fake-llm-v1",
             },
         ),
         ("approval_approved", manager.id, about),

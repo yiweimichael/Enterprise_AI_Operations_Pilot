@@ -257,6 +257,7 @@ def test_every_tool_call_is_written_to_the_audit_log(endpoint, db, manager):
             "result": {"views": ["analytics.v_ticket_facts"]},
             "thread_id": thread_id,
             "actor_role": "manager",
+            "model": "fake-llm-v1",
         },
         {
             "tool": "analytics_query",
@@ -265,6 +266,7 @@ def test_every_tool_call_is_written_to_the_audit_log(endpoint, db, manager):
             "result": {"reason": "The function now is not allowed."},
             "thread_id": thread_id,
             "actor_role": "manager",
+            "model": "fake-llm-v1",
         },
         {
             "tool": "analytics_query",
@@ -274,6 +276,7 @@ def test_every_tool_call_is_written_to_the_audit_log(endpoint, db, manager):
             "result": {"sql": RESULT.sql, "row_count": 2, "truncated": False, "duration_ms": 12},
             "thread_id": thread_id,
             "actor_role": "manager",
+            "model": "fake-llm-v1",
         },
     ]
 

@@ -73,12 +73,19 @@ class AuditedAnalyticsClient:
     """An AnalyticsClient that records every call for one user's request."""
 
     def __init__(
-        self, client: AnalyticsClient, db: Session, user: CurrentUser, thread_id: uuid.UUID
+        self,
+        client: AnalyticsClient,
+        db: Session,
+        user: CurrentUser,
+        thread_id: uuid.UUID,
+        *,
+        model: str,
     ) -> None:
         self._client = client
         self._db = db
         self._user = user
         self._thread_id = thread_id
+        self._model = model
 
     def describe(self, role: Role) -> AnalyticsSchema:
         return self._call(
@@ -131,6 +138,8 @@ class AuditedAnalyticsClient:
             thread_id=str(self._thread_id),
             # The role at the time of the call; the user's role can change later.
             actor_role=self._user.role,
+            # The model in use, which wrote the SQL of a query.
+            model=self._model,
         )
 
 

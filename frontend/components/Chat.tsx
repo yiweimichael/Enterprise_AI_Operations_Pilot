@@ -4,13 +4,16 @@
 // clicking one opens the exact source passage the backend checked it against. An
 // answer from analytics data shows the query's rows as a table instead, a report
 // shows its sections with citations and the rows its figures came from, and a
-// request to change a ticket shows the approval request it is waiting on.
+// request to change a ticket shows the approval request it is waiting on. The model
+// switch above the message box picks the model for each message, and every answer
+// says which model wrote it.
 
 import {
   useCallback,
   useEffect,
   useRef,
   useState,
+  useSyncExternalStore,
   type FormEvent,
   type KeyboardEvent,
 } from "react";
@@ -31,10 +34,20 @@ import {
   type ChatResponse,
   type Citation,
   type CurrentUser,
+  type ModelChoice,
 } from "@/lib/api";
+import {
+  DEFAULT_MODEL,
+  MODEL_CHOICES,
+  choiceLabel,
+  modelLabel,
+  readModelChoice,
+  saveModelChoice,
+  subscribeModelChoice,
+} from "@/lib/models";
 
 type Turn =
-  | { id: number; question: string; status: "pending" }
+  | { id: number; question: string; status: "pending"; model: ModelChoice }
   | { id: number; question: string; status: "answered"; response: ChatResponse }
   | { id: number; question: string; status: "failed"; error: string };
 
@@ -60,6 +73,8 @@ export default function Chat() {
   const [draft, setDraft] = useState("");
   const [openCitation, setOpenCitation] = useState<Citation | null>(null);
   const [approvalsOpen, setApprovalsOpen] = useState(false);
+  // Remembered in this browser; the server renders the default.
+  const model = useSyncExternalStore(subscribeModelChoice, readModelChoice, () => DEFAULT_MODEL);
   // Requests waiting for this user's decision, shown on the Approvals button.
   const [toDecide, setToDecide] = useState(0);
   const nextId = useRef(0);
@@ -130,12 +145,12 @@ export default function Chat() {
     question = question.trim();
     if (!question || pending) return;
     const id = nextId.current++;
-    setTurns((previous) => [...previous, { id, question, status: "pending" }]);
+    setTurns((previous) => [...previous, { id, question, status: "pending", model }]);
     setDraft("");
 
     let settled: Turn;
     try {
-      const response = await sendChat(question, threadId.current);
+      const response = await sendChat(question, threadId.current, model);
       threadId.current = response.thread_id;
       settled = { id, question, status: "answered", response };
     } catch (error) {
@@ -237,7 +252,9 @@ export default function Chat() {
               <div key={turn.id} className="turn">
                 <div className="bubble question">{turn.question}</div>
                 {turn.status === "pending" && (
-                  <div className="bubble answer muted">Working on your question…</div>
+                  <div className="bubble answer muted">
+                    Working on your question with {choiceLabel(turn.model)}…
+                  </div>
                 )}
                 {turn.status === "failed" && (
                   <div className="bubble answer error" role="alert">
@@ -255,6 +272,22 @@ export default function Chat() {
               </div>
             ))}
             <div ref={bottom} />
+          </div>
+
+          <div className="model-switch" role="group" aria-label="Model">
+            <span className="muted small">Model</span>
+            {MODEL_CHOICES.map((choice) => (
+              <button
+                key={choice.value}
+                type="button"
+                className={choice.value === model ? "active" : undefined}
+                aria-pressed={choice.value === model}
+                title={choice.hint}
+                onClick={() => saveModelChoice(choice.value)}
+              >
+                {choice.label}
+              </button>
+            ))}
           </div>
 
           <form className="composer" onSubmit={onSubmit}>
@@ -321,7 +354,12 @@ function Answer({
   };
 
   if (response.insufficient_evidence) {
-    return <div className="bubble answer insufficient">{response.answer}</div>;
+    return (
+      <div className="bubble answer insufficient">
+        {response.answer}
+        <ModelTag modelId={response.model} />
+      </div>
+    );
   }
 
   const segments = inlineClaims(response);
@@ -392,8 +430,14 @@ function Answer({
           </ol>
         </>
       )}
+
+      <ModelTag modelId={response.model} />
     </div>
   );
+}
+
+function ModelTag({ modelId }: { modelId: string }) {
+  return <p className="model-tag small muted">Answered by {modelLabel(modelId)}</p>;
 }
 
 // Lines that start a Markdown block: a heading, list item, quote, table, or code fence.

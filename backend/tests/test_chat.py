@@ -85,7 +85,14 @@ def memory_graph():
 def overrides() -> Iterator[dict]:
     """Dependency overrides for one test, removed afterwards."""
     yield app.dependency_overrides
-    for dependency in (chat.get_chat_llm, chat.get_chat_embedder, chat.get_chat_graph, get_db):
+    dependencies = (
+        chat.get_chat_llm,
+        chat.get_model_picker,
+        chat.get_chat_embedder,
+        chat.get_chat_graph,
+        get_db,
+    )
+    for dependency in dependencies:
         app.dependency_overrides.pop(dependency, None)
 
 
@@ -155,6 +162,77 @@ def test_chat_returns_a_typed_cited_answer(stub_search, overrides):
     assert "similarity" not in response.json()["citations"][0]
     # The role used for retrieval came from the session cookie.
     assert [user.role for user in stub_search["users"]] == ["manager"]
+
+
+def a_model(model_id: str) -> FakeLLM:
+    llm = FakeLLM(
+        replies=[cited_reply(("Hotels are capped at $250 a night.", HOTEL, "up to $250 per night"))]
+    )
+    llm.model = model_id
+    return llm
+
+
+@pytest.mark.parametrize("choice", ["opus", "sonnet", "haiku"])
+def test_the_chosen_model_answers_and_the_reply_names_it(stub_search, overrides, choice):
+    default = FakeLLM(replies=[])
+    models = {name: a_model(model_id) for name, model_id in chat.CHAT_MODELS.items()}
+    overrides[chat.get_chat_llm] = lambda: default
+    overrides[chat.get_model_picker] = lambda: models.__getitem__
+
+    response = signed_in(TestClient(app)).post(
+        "/api/chat", json={"message": "What is the hotel limit?", "model": choice}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["model"] == chat.CHAT_MODELS[choice]
+    assert [name for name, llm in models.items() if llm.calls] == [choice]
+    assert default.calls == []
+
+
+def test_without_a_choice_the_configured_model_answers(stub_search, overrides):
+    overrides[chat.get_chat_llm] = lambda: a_model("claude-opus-5-5")
+    overrides[chat.get_model_picker] = lambda: lambda choice: pytest.fail("no model was chosen")
+
+    response = post_chat(signed_in(TestClient(app)))
+
+    assert response.status_code == 200
+    assert response.json()["model"] == "claude-opus-5-5"
+
+
+# Only the listed names: a model ID, even a real one, could run up any bill.
+@pytest.mark.parametrize("model", ["claude-fable-5-2", "claude-haiku-5-5", "gpt", "", "Opus"])
+def test_a_model_outside_the_list_is_refused(stub_search, overrides, model):
+    llm = FakeLLM(replies=[])
+    overrides[chat.get_chat_llm] = lambda: llm
+
+    response = signed_in(TestClient(app)).post(
+        "/api/chat", json={"message": "What is the hotel limit?", "model": model}
+    )
+
+    assert response.status_code == 422
+    assert llm.calls == []
+
+
+@pytest.mark.parametrize(
+    "choice, model_id",
+    [("opus", "claude-opus-5-5"), ("sonnet", "claude-sonnet-5-5"), ("haiku", "claude-haiku-5-5")],
+)
+def test_each_choice_builds_a_client_for_its_model_once(monkeypatch, choice, model_id):
+    built: list[str | None] = []
+
+    def get_llm(settings, model=None):
+        built.append(model)
+        return FakeLLM()
+
+    monkeypatch.setattr(chat, "get_llm", get_llm)
+    chat._llm_for_model.cache_clear()
+    try:
+        pick = chat.get_model_picker()
+        assert pick(choice) is pick(choice)
+    finally:
+        chat._llm_for_model.cache_clear()
+
+    assert built == [model_id]
 
 
 def test_chat_returns_insufficient_evidence_without_calling_the_model(stub_search, overrides):

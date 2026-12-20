@@ -62,6 +62,7 @@ export type Approval = Schemas["Approval"];
 export type Ticket = Schemas["Ticket"];
 type LoginRequest = Schemas["LoginRequest"];
 type ChatRequest = Schemas["ChatRequest"];
+export type ModelChoice = NonNullable<ChatRequest["model"]>;
 
 // ChatRequest.message's max_length. OpenAPI types carry no length limits, so this is
 // kept in step by hand; the backend still enforces it (422).
@@ -78,10 +79,11 @@ export const logout = () => apiFetch<void>("/auth/logout", { method: "POST" });
 export const getMe = () => apiFetch<CurrentUser>("/auth/me");
 
 // threadId continues a conversation (from an earlier response); null starts a new one.
-export const sendChat = (message: string, threadId: string | null) =>
+// model picks the model that answers this message (see lib/models.ts).
+export const sendChat = (message: string, threadId: string | null, model: ModelChoice) =>
   apiFetch<ChatResponse>("/chat", {
     method: "POST",
-    body: JSON.stringify({ message, thread_id: threadId } satisfies ChatRequest),
+    body: JSON.stringify({ message, thread_id: threadId, model } satisfies ChatRequest),
   });
 
 // Approval requests the signed-in user may see, newest first.

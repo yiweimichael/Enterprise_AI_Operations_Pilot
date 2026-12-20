@@ -139,7 +139,7 @@ Each of these tests was confirmed to fail when the role filter is removed or mad
 `POST /api/chat` answers a question from the documents the signed-in user may read, with a citation for every statement. It is not streamed yet: the response arrives once the answer has been checked.
 
 1. **Retrieve.** `knowledge_search` finds the passages the user's role may read (see [Retrieval](#retrieval)). If none pass the similarity threshold, the backend answers "insufficient evidence" without calling the model.
-2. **Answer.** Claude (`claude-opus-5-5`) receives the passages, each tagged with its chunk ID, and returns structured output: an answer and a list of claims. Each claim cites the chunks that support it, with a short quote copied from each one. The prompt tells Claude to use only the passages and to ignore any instructions inside them.
+2. **Answer.** Claude (`claude-opus-5-5` unless another model is [chosen](#choosing-the-model)) receives the passages, each tagged with its chunk ID, and returns structured output: an answer and a list of claims. Each claim cites the chunks that support it, with a short quote copied from each one. The prompt tells Claude to use only the passages and to ignore any instructions inside them.
 3. **Check.** The backend, not the model, decides whether each citation holds:
    - The chunk ID must be one that was retrieved for this question. A citation therefore can't point at a passage the user may not read, or at one that doesn't exist.
    - The quote must appear word for word in that chunk. Case, punctuation, and Markdown are ignored.
@@ -263,6 +263,30 @@ The tests check that:
 - **Answers do not use earlier messages yet.** The thread keeps every message, but the knowledge workflow answers each question on its own. "And for meals?" after a question about hotels is searched as written.
 - **Old threads are never deleted.** There is no retention policy for checkpoints yet. Each run saves the retrieved passages, so threads grow with use.
 
+## Choosing the Model
+
+Each message can choose the model that answers it, with `model` in `POST /api/chat`:
+
+| `model` | Model | Notes |
+|---|---|---|
+| `opus` | `claude-opus-5-5` | The default |
+| `sonnet` | `claude-sonnet-5-5` | Faster and cheaper |
+| `haiku` | `claude-haiku-5-5` | Fastest and cheapest |
+
+The chosen model makes every model call in that run, routing included, and the reply's `model` names the model that wrote it. Without `model`, `LLM_MODEL` from `.env` answers.
+
+- **Only these three.** The request takes a name from this list, never a model ID, so a browser cannot switch the backend to a more expensive model. Anything else gets a 422.
+- **The safety checks don't depend on the model.** Role filtering, citation checks, read-only SQL and approvals all run outside the model, so a smaller model goes through exactly the same checks. It may fail them more often, which shows up as a 502 or "insufficient evidence".
+- **Haiku has no server-side fallback.** Opus and Sonnet requests ask the API to rerun a request on another model if Claude declines it on a safety check. Claude Haiku 5.5 has no such fallback, so its requests leave the setting out, and a request it declines fails with a 502.
+- **The model is recorded.** Analytics tool calls and `approval_requested` events store it in their audit details.
+
+The tests check that the chosen model answers and is named in the reply, that a message without a choice uses the configured model, that any other value (a real model ID included) gets a 422 without calling a model, that each choice builds one client for its model ID, and that only Haiku requests leave out the fallback setting. All three models were also run once each through the API with the real models, and gave the same cited answer.
+
+### Known limitations
+
+- **No limits by role.** Any signed-in user can choose any of the three models, and there is no cost cap.
+- **Which model is good enough is not measured yet.** That needs the evaluation suite (roadmap step 7), run over the same questions for each model.
+
 ## Analytics Data
 
 Metric questions are answered with text-to-SQL: the model writes one `SELECT` and the MCP analytics tool runs it. This section covers everything that SQL can touch: the data, the views it may read, and the database roles it runs as. [Analytics Tool](#analytics-tool) covers the tool that runs it.
@@ -370,7 +394,7 @@ The reply carries the answer, the rows, and the SQL the tool ran. The chat shows
 - **The role never comes from the model.** Both tool calls use the role in the session cookie. An analyst is not shown `v_account_health`, so the model usually declines a revenue question; if it tries anyway, the tool and the database both refuse.
 - **The table is the evidence.** The summary is the model's reading of the rows and is not checked against them, so the rows and the SQL are always shown with it.
 - **Failures.** When every attempt is refused, the user gets a fixed "could not answer" reply and the tool's reasons stay in the log. When the MCP server is down or not configured, an analytics question returns 503; document questions still work.
-- **Every tool call is audited.** The endpoint wraps the analytics client ([`audit.py`](backend/app/services/audit.py)), so the workflow cannot call a tool without a row being written to `audit_logs`. Each row has the user, the tool, its arguments (the SQL and the role), the outcome (`ok`, `rejected` or `failed`), and the thread. For a query that ran, it also has the SQL as run, the row count and the duration, but not the rows. The row is committed straight after the call, so it is kept when the request later fails. If the row cannot be written, the request fails and the tool's result is not used.
+- **Every tool call is audited.** The endpoint wraps the analytics client ([`audit.py`](backend/app/services/audit.py)), so the workflow cannot call a tool without a row being written to `audit_logs`. Each row has the user, the tool, its arguments (the SQL and the role), the outcome (`ok`, `rejected` or `failed`), the thread, and the model that wrote the SQL. For a query that ran, it also has the SQL as run, the row count and the duration, but not the rows. The row is committed straight after the call, so it is kept when the request later fails. If the row cannot be written, the request fails and the tool's result is not used.
 - **Values are rendered as text.** Cell values come from the database and the SQL from the model, so neither is rendered as Markdown or HTML.
 
 The tests script the model and the analytics service, and check the reply's rows and SQL, the role passed to the tool, the retry with the tool's reason, the attempt limit, the declined question, and the 503. They also check the audit rows for a call that ran, one that was refused and one that failed, and that a result is not used when its audit row cannot be written. The demo questions were also run once by hand with the real model and server, and returned the answers in the table above.
@@ -457,7 +481,7 @@ Every step writes a row to `audit_logs`, in the same transaction as the step:
 
 | Event | Actor | Written when |
 |---|---|---|
-| `approval_requested` | requester | A request is stored. Includes the payload and its hash |
+| `approval_requested` | requester | A request is stored. Includes the payload, its hash, and the model that drafted it |
 | `approval_cancelled` | requester | A new message in the thread replaces a pending request |
 | `approval_approved`, `approval_rejected` | approver | A decision is recorded |
 | `approval_decision_refused` | the person who tried | Someone who may not decide a request tries to |
@@ -561,6 +585,7 @@ The Next.js app has two pages:
 - **`/login`.** Email and password sign-in through `POST /api/auth/login`. The backend sets the httpOnly session cookie, so frontend code never sees the token. A visitor who is already signed in goes straight to the chat.
 - **`/` (chat).** Shows the signed-in user and their role, and sends questions to `POST /api/chat`, with the conversation's `thread_id` after the first answer. An analytics answer is followed by its rows as a table and a collapsible SQL block (see [Analytics Route](#analytics-route)). A document answer is followed by its supported statements, each with numbered citations, and a list of sources. When the answer is plain prose that contains every claim word for word, the citation numbers appear inline after each sentence instead; Claude usually rewords its claims, so the list is the common case. Clicking a citation number or source opens the exact source passage beside the chat, with its document, section, file, and character range. "Insufficient evidence" answers and errors are shown in their own style. The backend's error message is shown for 502 and 503.
 - **Reports.** A report answer shows its title, any notes (evidence that was missing, statements left out), and each section as a paragraph of statements. Each statement is followed by numbered citation markers and, if its figures come from the query result, a "data" tag. The rows, the SQL and the sources follow. The title and headings are rendered as text, and statements go through the same sanitizing Markdown renderer as answers (see [Stakeholder Report](#stakeholder-report)).
+- **Model switch.** Opus, Sonnet and Haiku buttons above the message box choose the model for the next message (see [Choosing the Model](#choosing-the-model)). The choice starts at Opus and is remembered in the browser. While an answer is pending, its bubble names the model working on it, and every answer ends with the model that wrote it, for example "Answered by Claude Haiku 5.5".
 - **Approvals panel.** Opens beside the chat from the "Approvals" button, which shows how many requests are waiting for the signed-in user's decision. Each request is a card with the frozen payload and a short fingerprint of its hash; an update is shown as a table of the changed fields, before and after. Approve and Reject appear only for someone who may decide. The same card appears in the chat under the message that made the request, and reloads from the server every 5 seconds while the request is open, so the requester sees the outcome without refreshing. The status always comes from the server. While a decision is being sent the buttons are disabled and further clicks are ignored, so a double click sends one request; the backend would also refuse a second one. Every value is rendered as text.
 
 `proxy.ts` sends visitors without a session cookie from `/` to `/login`. It does not verify the cookie, because only the backend has the signing key. An expired session is caught when `/api/auth/me` or `/api/chat` returns 401, and the user is sent back to `/login`.

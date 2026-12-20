@@ -59,6 +59,9 @@ class AnthropicLLM:
         self._client = client
         self._max_tokens = max_tokens
         self._effort = effort
+        # Claude Haiku 5.5 has no server-side fallback: a declined request stays
+        # declined, and a list of fallback models is a 400. Opus and Sonnet have one.
+        self._server_fallback = not model.startswith("claude-haiku-")
 
     def complete(self, system: str, messages: Sequence[Message]) -> str:
         return self._create(system, messages, {"effort": self._effort})
@@ -80,6 +83,11 @@ class AnthropicLLM:
     ) -> str:
         from anthropic import APIError
 
+        fallback = (
+            {"betas": [self._FALLBACK_BETA], "fallbacks": "default"}
+            if self._server_fallback
+            else {}
+        )
         try:
             response = self._client.beta.messages.create(
                 model=self.model,
@@ -88,8 +96,7 @@ class AnthropicLLM:
                 messages=[{"role": m.role, "content": m.content} for m in messages],
                 # Thinking is adaptive by default; effort sets how much it spends on thinking.
                 output_config=output_config,
-                betas=[self._FALLBACK_BETA],
-                fallbacks="default",
+                **fallback,
             )
         except APIError as error:
             # Raised once the SDK's own retries are used up.
@@ -172,7 +179,8 @@ class FakeLLM:
         return None
 
 
-def get_llm(settings: Settings) -> LLM:
+def get_llm(settings: Settings, model: str | None = None) -> LLM:
+    """The configured provider's client for `model`, by default `settings.llm_model`."""
     if settings.llm_provider == "fake":
         return FakeLLM()
     if settings.anthropic_api_key is None:
@@ -180,4 +188,4 @@ def get_llm(settings: Settings) -> LLM:
             "ANTHROPIC_API_KEY is not set. Add an Anthropic API key to .env, "
             "or set LLM_PROVIDER=fake to use scripted test replies."
         )
-    return AnthropicLLM(settings.llm_model, settings.anthropic_api_key.get_secret_value())
+    return AnthropicLLM(model or settings.llm_model, settings.anthropic_api_key.get_secret_value())

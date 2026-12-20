@@ -7,6 +7,9 @@ from typing import Annotated, Any, Literal, Self
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 Role = Literal["analyst", "manager", "admin"]
+# The models the chat offers. The browser sends one of these names, never a model ID;
+# app/chat.py maps each to its model.
+ModelChoice = Literal["opus", "sonnet", "haiku"]
 
 
 class LoginRequest(BaseModel):
@@ -67,6 +70,9 @@ class ChatRequest(BaseModel):
     # The conversation to continue, from an earlier ChatResponse; omit it to start one.
     # Threads belong to the signed-in user: another user's thread_id starts a new thread.
     thread_id: uuid.UUID | None = None
+    # The model that answers this message; omit it for the configured default
+    # (LLM_MODEL). Each message may use a different one.
+    model: ModelChoice | None = None
 
 
 class TableColumn(BaseModel):
@@ -251,3 +257,5 @@ class ChatReply(CitedAnswer):
 class ChatResponse(ChatReply):
     # Send this back with the next message to continue the same conversation.
     thread_id: uuid.UUID
+    # The ID of the model that wrote this reply, for example "claude-sonnet-5-5".
+    model: str

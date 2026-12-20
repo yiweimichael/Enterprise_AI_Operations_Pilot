@@ -787,3 +787,35 @@ button:disabled {
     border-top: 1px solid var(--border);
   }
 }
+
+/* ---------- Model switch ---------- */
+
+.model-switch {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  max-width: 800px;
+  margin: 0 auto;
+  padding: 8px 20px 0;
+}
+
+.model-switch button {
+  padding: 3px 12px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--foreground);
+  font-size: 13px;
+}
+
+.model-switch button.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.model-tag {
+  margin-top: 10px;
+}

@@ -90,9 +90,11 @@ def request_approval(
     requester: CurrentUser,
     thread_id: uuid.UUID,
     payload: dict[str, Any],
+    model: str,
 ) -> None:
-    """Store a pending request for `payload`. Calling again with the same id does
-    nothing, so a graph node that is run again does not create a second request."""
+    """Store a pending request for `payload`, drafted by `model`. Calling again with the
+    same id does nothing, so a graph node that is run again does not create a second
+    request."""
     action = _ACTION.validate_python(payload)
     payload = action_payload(action)
     created = db.execute(
@@ -119,6 +121,8 @@ def request_approval(
                 "thread_id": str(thread_id),
                 "payload": payload,
                 "payload_hash": payload_hash(payload),
+                # The model that drafted the payload from the requester's message.
+                "model": model,
             },
         )
     db.commit()

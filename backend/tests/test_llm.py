@@ -75,6 +75,29 @@ def test_anthropic_llm_sends_the_request_and_joins_text_blocks():
     assert call["fallbacks"] == "default"
 
 
+@pytest.mark.parametrize(
+    "model, server_fallback",
+    [("claude-opus-5-5", True), ("claude-sonnet-5-5", True), ("claude-haiku-5-5", False)],
+)
+def test_server_side_fallback_is_requested_only_where_the_model_has_one(model, server_fallback):
+    client = StubClient(stub_response(content=[SimpleNamespace(type="text", text="ok")]))
+
+    AnthropicLLM(model, client=client).complete("system", QUESTION)
+
+    (call,) = client.calls
+    assert call["model"] == model
+    # Haiku has none: "default" would do nothing and a list of models is a 400.
+    assert ("fallbacks" in call) is server_fallback
+    assert ("betas" in call) is server_fallback
+
+
+def test_get_llm_uses_the_model_asked_for_or_the_configured_one():
+    settings = Settings(jwt_secret="x" * 32, anthropic_api_key="key", llm_model="claude-opus-5-5")
+
+    assert get_llm(settings).model == "claude-opus-5-5"
+    assert get_llm(settings, "claude-haiku-5-5").model == "claude-haiku-5-5"
+
+
 def test_anthropic_llm_raises_on_refusal():
     response = stub_response("refusal", stop_details=SimpleNamespace(category="cyber"))
     llm = AnthropicLLM("claude-opus-5-5", client=StubClient(response))

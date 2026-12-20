@@ -239,6 +239,8 @@ export interface components {
         ChatRequest: {
             /** Message */
             message: string;
+            /** Model */
+            model?: ("opus" | "sonnet" | "haiku") | null;
             /** Thread Id */
             thread_id?: string | null;
         };
@@ -253,6 +255,8 @@ export interface components {
             claims: components["schemas"]["Claim"][];
             /** Insufficient Evidence */
             insufficient_evidence: boolean;
+            /** Model */
+            model: string;
             report?: components["schemas"]["Report"] | null;
             table?: components["schemas"]["ResultTable"] | null;
             /**
